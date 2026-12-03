@@ -1,15 +1,49 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { getMSSQLWritePool, sql } from '@/lib/mssql'
+import { getVerifiedOnboardingIdentity } from '@/lib/auth/server-auth'
+import {
+  PREAUTH_COOKIE_NAME,
+  SESSION_COOKIE_NAME,
+  SESSION_MAX_AGE_SECONDS,
+  createSessionToken,
+  getCookieOptions,
+  type AppUserRole,
+} from '@/lib/auth/session-token'
 
 export const dynamic = 'force-dynamic'
 
+function normalizeRole(rawRole?: string | null): AppUserRole {
+  const upper = (rawRole || '').trim().toUpperCase()
+  if (upper === 'SUPER_ADMIN') return 'SUPER_ADMIN'
+  if (upper === 'ADMIN') return 'ADMIN'
+  return 'USER'
+}
+
 export async function POST(req: NextRequest) {
   try {
-    const { action, userId, displayName, email, password, firstName, lastName } = await req.json()
+    // Must carry verified onboarding/session cookie minted from real LINE Access Token
+    const identity = await getVerifiedOnboardingIdentity(req)
+    if (!identity) {
+      return NextResponse.json(
+        { error: 'กรุณาเปิดใช้งานผ่าน LINE Application เพื่อยืนยันตัวตนก่อนผูกบัญชี' },
+        { status: 401 }
+      )
+    }
 
-    if (!userId) {
-      return NextResponse.json({ error: 'ไม่พบ LINE User ID' }, { status: 400 })
+    const { action, displayName, email, password } = await req.json()
+    const verifiedLineUserId = identity.lineUserId
+    const verifiedDisplayName = displayName || identity.displayName
+
+    if (action !== 'link') {
+      return NextResponse.json(
+        { error: 'ระบบอนุญาตเฉพาะการผูกบัญชีพนักงานที่มีอยู่แล้ว หรือส่งคำขออนุมัติใหม่' },
+        { status: 400 }
+      )
+    }
+
+    if (!email || !password) {
+      return NextResponse.json({ error: 'กรุณากรอกอีเมลและรหัสผ่าน' }, { status: 400 })
     }
 
     const pool = await getMSSQLWritePool()
@@ -17,138 +51,97 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'ไม่สามารถเชื่อมต่อฐานข้อมูล SQL Server ได้' }, { status: 500 })
     }
 
-    let dbUserId: number | null = null
+    const userReq = pool.request()
+    userReq.input('email', sql.VarChar, String(email).trim())
+    userReq.input('password', sql.VarChar, String(password))
+    const userRes = await userReq.query(`
+      SELECT UserID, RoleCode
+      FROM dbo.EV_User
+      WHERE UserEmail = @email AND UserPassword = @password AND IsActive = 1
+    `)
 
-    if (action === 'link') {
-      // --- LINK EXISTING ACCOUNT ---
-      if (!email || !password) {
-        return NextResponse.json({ error: 'กรุณากรอกอีเมลและรหัสผ่าน' }, { status: 400 })
-      }
-
-      const userReq = pool.request()
-      userReq.input('email', sql.VarChar, email.trim())
-      userReq.input('password', sql.VarChar, password)
-      const userRes = await userReq.query(`
-        SELECT UserID, FirstName, LastName 
-        FROM dbo.EV_User 
-        WHERE UserEmail = @email AND UserPassword = @password AND IsActive = 1
-      `)
-
-      if (userRes.recordset.length === 0) {
-        return NextResponse.json({ error: 'อีเมลหรือรหัสผ่านไม่ถูกต้อง หรือบัญชีของคุณถูกระงับการใช้งาน' }, { status: 400 })
-      }
-
-      dbUserId = userRes.recordset[0].UserID
-
-      // Update LineUserId in SQL Server EV_User (Best effort - proceed even if UPDATE permission is denied)
-      try {
-        const updSqlReq = pool.request()
-        updSqlReq.input('userId', sql.Int, dbUserId)
-        updSqlReq.input('lineUserId', sql.VarChar, userId)
-        await updSqlReq.query(`
-          UPDATE dbo.EV_User 
-          SET LineUserId = @lineUserId, ModifiedDatetime = GETDATE()
-          WHERE UserID = @userId
-        `)
-      } catch (sqlErr: any) {
-        console.warn('[Liff Associate] Denied or failed to update SQL Server EV_User LineUserId, proceeding with Postgres association. Error:', sqlErr.message)
-      }
-
-    } else if (action === 'create') {
-      // --- CREATE NEW ACCOUNT (TEMPORARILY DISABLED) ---
-      return NextResponse.json({
-        error: 'ระบบปิดการลงทะเบียนผู้ใช้งานใหม่ชั่วคราว กรุณาติดต่อผู้ดูแลระบบ (Admin) เพื่อสร้างบัญชีใหม่'
-      }, { status: 400 })
-
-      if (!email || !password || !firstName || !lastName) {
-        return NextResponse.json({ error: 'กรุณากรอกข้อมูลให้ครบถ้วนทุกช่อง' }, { status: 400 })
-      }
-
-      // Check if email already exists (Best effort)
-      let emailExists = false
-      try {
-        const checkReq = pool!.request()
-        checkReq.input('email', sql.VarChar, email.trim())
-        const checkRes = await checkReq.query(`
-          SELECT UserID FROM dbo.EV_User WHERE UserEmail = @email
-        `)
-        if (checkRes.recordset.length > 0) {
-          emailExists = true
-        }
-      } catch (checkErr) {
-        console.warn('[Liff Associate] Failed to check email in SQL Server, proceeding. Error:', checkErr)
-      }
-
-      if (emailExists) {
-        return NextResponse.json({ error: 'อีเมลนี้ถูกใช้งานในระบบแล้ว กรุณาเลือกผูกบัญชีเดิมหรือเปลี่ยนอีเมล' }, { status: 400 })
-      }
-
-      // Insert new user to SQL Server
-      try {
-        const insReq = pool!.request()
-        insReq.input('userName', sql.VarChar, email.trim())
-        insReq.input('password', sql.VarChar, password)
-        insReq.input('email', sql.VarChar, email.trim())
-        insReq.input('firstName', sql.VarChar, firstName.trim())
-        insReq.input('lastName', sql.VarChar, lastName.trim())
-        insReq.input('lineUserId', sql.VarChar, userId)
-
-        const insRes = await insReq.query(`
-          INSERT INTO dbo.EV_User (
-            UserName, UserPassword, UserEmail, FirstName, LastName, 
-            IsActive, RoleCode, LineUserId, StartDate, CreatedDatetime
-          )
-          VALUES (
-            @userName, @password, @email, @firstName, @lastName, 
-            1, 'USER', @lineUserId, GETDATE(), GETDATE()
-          );
-          SELECT SCOPE_IDENTITY() AS NewUserID;
-        `)
-
-        dbUserId = insRes.recordset[0].NewUserID
-      } catch (sqlErr: any) {
-        console.error('[Liff Associate SQL Insert Error]', sqlErr)
-        return NextResponse.json({
-          error: `ไม่สามารถบันทึกบัญชีผู้ใช้ใหม่ลงฐานข้อมูลได้: ${sqlErr.message}`
-        }, { status: 500 })
-      }
-    } else {
-      return NextResponse.json({ error: 'Invalid action' }, { status: 400 })
+    if (userRes.recordset.length === 0) {
+      return NextResponse.json(
+        { error: 'อีเมลหรือรหัสผ่านไม่ถูกต้อง หรือบัญชีของคุณถูกระงับการใช้งาน' },
+        { status: 400 }
+      )
     }
 
-    // Upsert into PostgreSQL line_registrations
-    const reg = await prisma.lineRegistration.upsert({
-      where: { lineUserId: userId },
+    const dbUserId = Number(userRes.recordset[0].UserID)
+    const sqlRole = normalizeRole(userRes.recordset[0].RoleCode)
+
+    try {
+      const updSqlReq = pool.request()
+      updSqlReq.input('userId', sql.Int, dbUserId)
+      updSqlReq.input('lineUserId', sql.VarChar, verifiedLineUserId)
+      await updSqlReq.query(`
+        UPDATE dbo.EV_User
+        SET LineUserId = @lineUserId, ModifiedDatetime = GETDATE()
+        WHERE UserID = @userId
+      `)
+    } catch (sqlErr: unknown) {
+      console.warn(
+        '[Liff Associate] Denied or failed to update SQL Server EV_User LineUserId:',
+        sqlErr instanceof Error ? sqlErr.message : sqlErr
+      )
+    }
+
+    const existingReg = await prisma.lineRegistration.findUnique({
+      where: { lineUserId: verifiedLineUserId },
+    })
+
+    if (existingReg && !existingReg.isActive) {
+      return NextResponse.json(
+        { error: 'บัญชี LINE นี้ถูกระงับสิทธิ์การใช้งาน กรุณาติดต่อผู้ดูแลระบบ' },
+        { status: 403 }
+      )
+    }
+
+    const updatedReg = await prisma.lineRegistration.upsert({
+      where: { lineUserId: verifiedLineUserId },
       update: {
-        displayName: displayName || null,
-        isActive: true,
+        displayName: verifiedDisplayName || null,
+        ev7UserId: dbUserId,
       },
       create: {
-        lineUserId: userId,
-        displayName: displayName || null,
+        lineUserId: verifiedLineUserId,
+        displayName: verifiedDisplayName || null,
         system: 'EV7',
         isActive: true,
+        ev7UserId: dbUserId,
+        role: sqlRole,
       },
     })
 
-    const finalUserId = dbUserId!
+    const pgRole = normalizeRole(updatedReg.role)
+    const finalRole: AppUserRole =
+      pgRole === 'SUPER_ADMIN' || sqlRole === 'SUPER_ADMIN'
+        ? 'SUPER_ADMIN'
+        : pgRole === 'ADMIN' || sqlRole === 'ADMIN'
+          ? 'ADMIN'
+          : 'USER'
 
-    // Update the ev7UserId in PostgreSQL to finalUserId
-    const updatedReg = await prisma.lineRegistration.update({
-      where: { id: reg.id },
-      data: {
-        ev7UserId: finalUserId,
-      },
+    // Upgrade user to full authenticated HttpOnly session cookie immediately
+    const sessionToken = await createSessionToken({
+      lineUserId: verifiedLineUserId,
+      ev7UserId: dbUserId,
+      role: finalRole,
+      displayName: verifiedDisplayName || '',
     })
 
-    return NextResponse.json({
+    const res = NextResponse.json({
       success: true,
-      message: action === 'link' ? 'ผูกบัญชีสำเร็จเรียบร้อยแล้ว!' : 'ลงทะเบียนและเปิดใช้สิทธิ์บัญชีเรียบร้อยแล้ว!',
-      registration: updatedReg
+      message: 'ผูกบัญชีสำเร็จเรียบร้อยแล้ว!',
+      registration: updatedReg,
     })
-
-  } catch (err: any) {
+    res.cookies.set(SESSION_COOKIE_NAME, sessionToken, getCookieOptions(SESSION_MAX_AGE_SECONDS))
+    res.cookies.delete(PREAUTH_COOKIE_NAME)
+    return res
+  } catch (err: unknown) {
     console.error('[Liff Associate API Error]', err)
-    return NextResponse.json({ error: `เกิดข้อผิดพลาดภายในระบบ: ${err.message}` }, { status: 500 })
+    return NextResponse.json(
+      { error: 'เกิดข้อผิดพลาดภายในระบบในการผูกบัญชี' },
+      { status: 500 }
+    )
   }
 }

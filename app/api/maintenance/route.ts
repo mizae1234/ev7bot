@@ -394,8 +394,8 @@ export async function GET(req: NextRequest) {
       update_date: m.UpdateDate || null,
       create_user_id: m.CreateUserID || null,
       update_user_id: m.UpdateUserID || null,
-      create_user_name: m.CreateUserFirstName ? `${m.CreateUserFirstName} ${m.CreateUserLastName || ''}`.trim() : null,
-      update_user_name: m.UpdateUserFirstName ? `${m.UpdateUserFirstName} ${m.UpdateUserLastName || ''}`.trim() : null,
+      create_user_name: m.CreateUserFirstName ? String(m.CreateUserFirstName).trim().split(/\s+/)[0] : null,
+      update_user_name: m.UpdateUserFirstName ? String(m.UpdateUserFirstName).trim().split(/\s+/)[0] : null,
     }))
 
     return NextResponse.json(

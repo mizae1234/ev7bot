@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react'
 import { useRouter, useParams } from 'next/navigation'
+import { AuthGuard } from '@/components/ui/AuthGuard'
 
 interface FollowUpLog {
   followUpId: number
@@ -24,21 +25,23 @@ export default function EditMaintenancePage() {
   const id = params?.id ? String(params.id) : '10023'
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-6 text-center">
-      <div className="bg-white rounded-3xl p-8 border border-slate-200 shadow-xl max-w-md w-full space-y-4">
-        <div className="w-16 h-16 bg-amber-50 rounded-full border border-amber-200 flex items-center justify-center text-3xl mx-auto">🚧</div>
-        <h2 className="text-xl font-bold text-slate-900">หน้านี้ยังไม่เปิดใช้งาน</h2>
-        <p className="text-sm text-slate-500 leading-relaxed">
-          ระบบยังไม่เปิดให้แก้ไข/อัปเดตใบแจ้งซ่อมผ่านหน้าจอ Web Admin Desktop ในขณะนี้ กรุณาทำรายการผ่านมือถือ (Mobile LIFF) แทน
-        </p>
-        <button
-          onClick={() => router.back()}
-          className="w-full bg-indigo-650 hover:bg-indigo-700 text-white font-bold py-3 px-6 rounded-2xl shadow-md transition"
-        >
-          ย้อนกลับ
-        </button>
+    <AuthGuard>
+      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-6 text-center">
+        <div className="bg-white rounded-3xl p-8 border border-slate-200 shadow-xl max-w-md w-full space-y-4">
+          <div className="w-16 h-16 bg-amber-50 rounded-full border border-amber-200 flex items-center justify-center text-3xl mx-auto">🚧</div>
+          <h2 className="text-xl font-bold text-slate-900">หน้านี้ยังไม่เปิดใช้งาน</h2>
+          <p className="text-sm text-slate-500 leading-relaxed">
+            ระบบยังไม่เปิดให้แก้ไข/อัปเดตใบแจ้งซ่อมผ่านหน้าจอ Web Admin Desktop ในขณะนี้ กรุณาทำรายการผ่านมือถือ (Mobile LIFF) แทน
+          </p>
+          <button
+            onClick={() => router.back()}
+            className="w-full bg-indigo-650 hover:bg-indigo-700 text-white font-bold py-3 px-6 rounded-2xl shadow-md transition"
+          >
+            ย้อนกลับ
+          </button>
+        </div>
       </div>
-    </div>
+    </AuthGuard>
   )
 
   const [submitting, setSubmitting] = useState(false)

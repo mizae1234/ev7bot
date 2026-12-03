@@ -1,51 +1,53 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3'
 import { env } from '@/lib/env'
-import { prisma } from '@/lib/prisma'
 import { parsePolicyFileName } from '@/lib/policy/policy-parser'
 import { savePolicyPdfRecord } from '@/lib/policy/policy-service'
+import { requireApiSession } from '@/lib/auth/server-auth'
+import { validateUploadedFile } from '@/lib/security/file-validator'
 
 export const dynamic = 'force-dynamic'
+
+const MAX_BATCH_POLICY_FILES = 60
 
 const s3Client = new S3Client({
   endpoint: env.SPACES_ENDPOINT,
   region: env.SPACES_REGION,
   credentials: {
     accessKeyId: env.SPACES_KEY,
-    secretAccessKey: env.SPACES_SECRET
-  }
+    secretAccessKey: env.SPACES_SECRET,
+  },
 })
 
 export async function POST(req: NextRequest) {
   try {
+    const auth = await requireApiSession(req)
+    if (!auth.ok) return auth.response
+
+    const ev7UserId = auth.session.ev7UserId
+
     const formData = await req.formData()
-    const files = formData.getAll('files') as File[]
-    const lineUserId = (formData.get('lineUserId') as string) || ''
+    const files = formData.getAll('files').filter((f): f is File => f instanceof File)
     const globalCompany = (formData.get('insuranceCompany') as string) || 'ไอแคร์ประกันภัย'
     const metadataStr = (formData.get('metadata') as string) || ''
 
-    if (!files || files.length === 0) {
+    if (files.length === 0) {
       return NextResponse.json({ error: 'ไม่พบไฟล์ PDF สำหรับอัปโหลด' }, { status: 400 })
     }
 
-    // Resolve ev7UserId
-    let ev7UserId = 1
-    if (lineUserId) {
-      try {
-        const reg = await prisma.lineRegistration.findUnique({ where: { lineUserId } })
-        if (reg?.ev7UserId) ev7UserId = reg.ev7UserId
-      } catch (e) {
-        // fallback
-      }
+    if (files.length > MAX_BATCH_POLICY_FILES) {
+      return NextResponse.json(
+        { error: `อัปโหลดแบบกลุ่มได้ไม่เกินครั้งละ ${MAX_BATCH_POLICY_FILES} ไฟล์` },
+        { status: 400 }
+      )
     }
 
-    // Parse overrides if any passed from client preview
-    let overridesMap: Record<string, any> = {}
+    let overridesMap: Record<string, Record<string, string>> = {}
     if (metadataStr) {
       try {
         overridesMap = JSON.parse(metadataStr)
-      } catch (e) {
-        // ignore
+      } catch {
+        // ignore invalid json
       }
     }
 
@@ -55,6 +57,13 @@ export async function POST(req: NextRequest) {
 
     for (const file of files) {
       try {
+        // Enforce true %PDF- magic bytes & size limit
+        const validated = await validateUploadedFile(file, ['pdf'], 20 * 1024 * 1024)
+        if (!validated.ok) {
+          errors.push(validated.error)
+          continue
+        }
+
         const parsed = parsePolicyFileName(file.name, file.size)
         const override = overridesMap[file.name] || {}
 
@@ -68,29 +77,27 @@ export async function POST(req: NextRequest) {
         const company = override.insuranceCompany || globalCompany
 
         if (!vinNo || !endDate || !policyNo || docType === 'UNKNOWN') {
-          errors.push(`ไฟล์ "${file.name}": ข้อมูลไม่ครบถ้วนหรือไม่สามารถอ่านเลขตัวถัง/วันหมดอายุได้`)
+          errors.push(
+            `ไฟล์ "${file.name}": ข้อมูลไม่ครบถ้วนหรือไม่สามารถอ่านเลขตัวถัง/วันหมดอายุได้`
+          )
           continue
         }
 
-        // Sanitize S3 key
         const folder = docType === 'INSURANCE' ? 'Insurance' : 'Act'
-        const cleanName = file.name.replace(/[^a-zA-Z0-9.-]/g, '_')
-        const s3Key = `Policies/${folder}/${yearMonth}/${Date.now()}_${cleanName}`
+        const s3Key = `Policies/${folder}/${yearMonth}/${validated.data.safeGeneratedName}`
 
         if (!env.MOCK_MODE) {
-          const arrayBuffer = await file.arrayBuffer()
-          const buffer = Buffer.from(arrayBuffer)
-
-          await s3Client.send(new PutObjectCommand({
-            Bucket: env.SPACES_BUCKET,
-            Key: s3Key,
-            Body: buffer,
-            ContentType: 'application/pdf',
-            ACL: 'public-read'
-          }))
+          await s3Client.send(
+            new PutObjectCommand({
+              Bucket: env.SPACES_BUCKET,
+              Key: s3Key,
+              Body: validated.data.buffer,
+              ContentType: 'application/pdf',
+              ACL: 'public-read',
+            })
+          )
         }
 
-        // Save DB Record & Policy Log
         await savePolicyPdfRecord({
           vinNo,
           docType,
@@ -100,24 +107,24 @@ export async function POST(req: NextRequest) {
           startDate,
           endDate,
           company,
-          originalFileName: file.name,
+          originalFileName: validated.data.sanitizedOriginalName,
           filePath: s3Key,
-          fileSize: file.size,
-          userId: ev7UserId
+          fileSize: validated.data.size,
+          userId: ev7UserId,
         })
 
         results.push({
-          fileName: file.name,
+          fileName: validated.data.sanitizedOriginalName,
           vinNo,
           docType,
           policyType,
           policyNo,
           endDate,
-          s3Key
+          s3Key,
         })
-      } catch (fileErr: any) {
+      } catch (fileErr: unknown) {
         console.error(`[Upload error for ${file.name}]`, fileErr)
-        errors.push(`ไฟล์ "${file.name}": ${fileErr.message || 'เกิดข้อผิดพลาดในการบันทึก'}`)
+        errors.push(`ไฟล์ "${file.name}": เกิดข้อผิดพลาดในการบันทึก`)
       }
     }
 
@@ -127,10 +134,13 @@ export async function POST(req: NextRequest) {
       uploadedCount: results.length,
       failedCount: errors.length,
       results,
-      errors
+      errors,
     })
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('[POST /api/policy/upload Error]', err)
-    return NextResponse.json({ error: err.message || 'เกิดข้อผิดพลาดในการอัปโหลด' }, { status: 500 })
+    return NextResponse.json(
+      { error: 'เกิดข้อผิดพลาดในการอัปโหลดไฟล์กรมธรรม์' },
+      { status: 500 }
+    )
   }
 }

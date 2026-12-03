@@ -21,26 +21,12 @@ function formatDateTh(dateStr: string | Date | null | undefined): string {
 
 export async function POST(req: NextRequest) {
   try {
+    const { requireApiSession } = await import('@/lib/auth/server-auth')
+    const auth = await requireApiSession(req, ['ADMIN', 'SUPER_ADMIN'])
+    if (!auth.ok) return auth.response
+
     const body = await req.json()
-    const { id, passcode, userId } = body
-
-    // 1. Verify Passcode
-    if (passcode !== 'ev7admin') {
-      return NextResponse.json({ error: 'Unauthorized: Invalid passcode' }, { status: 401 })
-    }
-
-    if (!userId) {
-      return NextResponse.json({ error: 'Missing userId parameter' }, { status: 400 })
-    }
-
-    // 2. Check Database Role
-    const caller = userId === 'usr_mock_dev' ? { role: 'SUPER_ADMIN' } : await prisma.lineRegistration.findUnique({
-      where: { lineUserId: userId }
-    })
-
-    if (!caller || (caller.role !== 'ADMIN' && caller.role !== 'SUPER_ADMIN')) {
-      return NextResponse.json({ error: 'Forbidden: Admins only' }, { status: 403 })
-    }
+    const { id } = body
 
     const taskId = parseInt(id, 10)
     if (isNaN(taskId)) {

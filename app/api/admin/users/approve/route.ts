@@ -2,30 +2,17 @@ import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { getMSSQLWritePool, sql } from '@/lib/mssql'
 import { lineClient } from '@/lib/line'
+import { requireApiSession } from '@/lib/auth/server-auth'
 
 export const dynamic = 'force-dynamic'
 
 export async function POST(req: NextRequest) {
   try {
+    const auth = await requireApiSession(req, ['SUPER_ADMIN'])
+    if (!auth.ok) return auth.response
+
     const body = await req.json()
-    const { requestId, action, passcode, userId } = body
-
-    if (passcode !== 'ev7admin') {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
-
-    if (!userId) {
-      return NextResponse.json({ error: 'Missing userId parameter' }, { status: 400 })
-    }
-
-    // 1. Check database role of caller (must be Super Admin)
-    const caller = userId === 'usr_mock_dev' ? { role: 'SUPER_ADMIN' } : await prisma.lineRegistration.findUnique({
-      where: { lineUserId: userId }
-    })
-
-    if (!caller || caller.role !== 'SUPER_ADMIN') {
-      return NextResponse.json({ error: 'Forbidden: Super Admin only' }, { status: 403 })
-    }
+    const { requestId, action } = body
 
     if (!requestId || !action || !['approve', 'reject'].includes(action)) {
       return NextResponse.json({ error: 'Invalid parameters' }, { status: 400 })

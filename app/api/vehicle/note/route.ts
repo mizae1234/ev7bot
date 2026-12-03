@@ -8,8 +8,13 @@ export const dynamic = 'force-dynamic'
 
 export async function POST(req: NextRequest) {
   try {
+    const { requireApiSession } = await import('@/lib/auth/server-auth')
+    const auth = await requireApiSession(req)
+    if (!auth.ok) return auth.response
+
     const body = await req.json()
-    const { inventoryItemId, noteDetail, registerNo, lineUserId, attachments, sourceProcess, refDocNo } = body
+    const { inventoryItemId, noteDetail, registerNo, attachments, sourceProcess, refDocNo } = body
+    const lineUserId = auth.session.lineUserId
 
     if (!inventoryItemId) {
       return NextResponse.json({ error: 'ไม่พบรหัสครุภัณฑ์ (InventoryItemID)' }, { status: 400 })

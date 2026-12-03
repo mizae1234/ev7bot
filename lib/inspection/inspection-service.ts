@@ -81,7 +81,12 @@ export async function resolveEv7User(lineUserId: string | undefined): Promise<{ 
 /** ตรวจสอบสิทธิ์ว่ามี Role เป็น ADMIN หรือ SUPER_ADMIN หรือไม่ */
 export async function verifyAdminRole(lineUserId: string | undefined): Promise<boolean> {
   if (!lineUserId) return false
-  if (lineUserId === 'usr_mock_dev') return true
+  if (
+    process.env.NODE_ENV === 'development' &&
+    (lineUserId === 'usr_mock_dev' || lineUserId === 'dev_local_user')
+  ) {
+    return true
+  }
 
   // 1. Try PostgreSQL (Prisma)
   try {

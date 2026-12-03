@@ -83,6 +83,13 @@ const navGroups: NavGroup[] = [
     icon: '📂',
     items: [
       {
+        name: 'วิเคราะห์ผลการดำเนินงาน',
+        href: '/performance',
+        desc: 'กราฟเส้นเปรียบเทียบแนวโน้มทุกมิติ รายเดือน/สัปดาห์',
+        icon: '📈',
+        badge: 'NEW'
+      },
+      {
         name: 'ประกันภัย & ภาษีรถยนต์',
         href: '/policies',
         desc: 'จัดการประกัน พ.ร.บ. ภาษี และเอกสาร PDF',

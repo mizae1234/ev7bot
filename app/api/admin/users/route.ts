@@ -1,31 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { getMSSQLPool, getMSSQLWritePool, sql } from '@/lib/mssql'
+import { requireApiSession } from '@/lib/auth/server-auth'
 
 export const dynamic = 'force-dynamic'
 
 export async function GET(req: NextRequest) {
   try {
+    const auth = await requireApiSession(req, ['SUPER_ADMIN'])
+    if (!auth.ok) return auth.response
+
     const searchParams = req.nextUrl.searchParams
-    const passcode = searchParams.get('passcode')
-    const userId = searchParams.get('userId')
-
-    if (passcode !== 'ev7admin') {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
-
-    if (!userId) {
-      return NextResponse.json({ error: 'Missing userId parameter' }, { status: 400 })
-    }
-
-    // Check database role of caller
-    const caller = userId === 'usr_mock_dev' ? { role: 'SUPER_ADMIN' } : await prisma.lineRegistration.findUnique({
-      where: { lineUserId: userId }
-    })
-
-    if (!caller || caller.role !== 'SUPER_ADMIN') {
-      return NextResponse.json({ error: 'Forbidden: Super Admin only' }, { status: 403 })
-    }
 
     const isExport = searchParams.get('export') === 'true'
     const page = parseInt(searchParams.get('page') || '1', 10)
@@ -159,25 +144,11 @@ export async function GET(req: NextRequest) {
 
 export async function PATCH(req: NextRequest) {
   try {
+    const auth = await requireApiSession(req, ['SUPER_ADMIN'])
+    if (!auth.ok) return auth.response
+
     const body = await req.json()
-    const { lineUserId, role, isActive, ev7UserId, receiveAllNotes, branchCode, passcode, userId } = body
-
-    if (passcode !== 'ev7admin') {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
-
-    if (!userId) {
-      return NextResponse.json({ error: 'Missing userId parameter' }, { status: 400 })
-    }
-
-    // Check database role of caller
-    const caller = userId === 'usr_mock_dev' ? { role: 'SUPER_ADMIN' } : await prisma.lineRegistration.findUnique({
-      where: { lineUserId: userId }
-    })
-
-    if (!caller || caller.role !== 'SUPER_ADMIN') {
-      return NextResponse.json({ error: 'Forbidden: Super Admin only' }, { status: 403 })
-    }
+    const { lineUserId, role, isActive, ev7UserId, receiveAllNotes, branchCode } = body
 
     if (!lineUserId) {
       return NextResponse.json({ error: 'Missing lineUserId' }, { status: 400 })

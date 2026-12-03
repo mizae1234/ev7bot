@@ -57,26 +57,9 @@ function aggregate(logs: { inputTokens: number | null; outputTokens: number | nu
 
 export async function GET(req: NextRequest) {
   try {
-    const searchParams = req.nextUrl.searchParams
-    const passcode = searchParams.get('passcode')
-    const userId = searchParams.get('userId')
-
-    if (passcode !== 'ev7admin') {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
-
-    if (!userId) {
-      return NextResponse.json({ error: 'Missing userId parameter' }, { status: 400 })
-    }
-
-    // Check database role of caller
-    const caller = userId === 'usr_mock_dev' ? { role: 'SUPER_ADMIN' } : await prisma.lineRegistration.findUnique({
-      where: { lineUserId: userId }
-    })
-
-    if (!caller || caller.role !== 'SUPER_ADMIN') {
-      return NextResponse.json({ error: 'Forbidden: Super Admin only' }, { status: 403 })
-    }
+    const { requireApiSession } = await import('@/lib/auth/server-auth')
+    const auth = await requireApiSession(req, ['SUPER_ADMIN'])
+    if (!auth.ok) return auth.response
 
     // Date calculations (Bangkok timezone)
     const now = new Date()

@@ -238,8 +238,8 @@ export async function GET(req: NextRequest) {
         insuranceCode: rec.InsuranceCode || '-',
         claimNumber: rec.ClaimNumber || '-',
         contractNo: rec.ContractNo || '-',
-        customerName: rec.CustomerFirstName ? `${rec.CustomerFirstName} ${rec.CustomerLastName || ''}`.trim() : 'ไม่ระบุลูกค้า',
-        customerPhone: rec.CustomerPhone || '-',
+        customerName: rec.CustomerFirstName ? String(rec.CustomerFirstName).trim().split(/\s+/)[0] : 'ไม่ระบุลูกค้า',
+        customerPhone: rec.CustomerPhone ? `***-${String(rec.CustomerPhone).replace(/\D/g, '').slice(-4)}` : '-',
         replacementVin: rec.ReplacementVin || null,
         replacementRegisterNo: rec.ReplacementRegisterNo || null,
         latestFollowUpDetail: rec.LatestFollowUpDetail || null,
@@ -368,8 +368,12 @@ export async function GET(req: NextRequest) {
 // POST: Add a new follow-up record for a maintenance case
 export async function POST(req: NextRequest) {
   try {
+    const { requireApiSession } = await import('@/lib/auth/server-auth')
+    const auth = await requireApiSession(req)
+    if (!auth.ok) return auth.response
+
     const body = await req.json()
-    const { maintenanceId, followUpDetail, userId } = body
+    const { maintenanceId, followUpDetail } = body
 
     if (!maintenanceId || !followUpDetail || !followUpDetail.trim()) {
       return NextResponse.json({ error: 'ข้อมูลไม่ครบถ้วน (ต้องการ maintenanceId และ followUpDetail)' }, { status: 400 })
@@ -380,7 +384,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'ไม่สามารถเชื่อมต่อฐานข้อมูลเขียนได้' }, { status: 500 })
     }
 
-    const dbUserId = userId || 1 // Fallback to System User ID = 1
+    const dbUserId = auth.session.ev7UserId
 
     const insReq = pool.request()
     insReq.input('maintId', sql.Int, maintenanceId)

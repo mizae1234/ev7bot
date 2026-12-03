@@ -2,36 +2,21 @@ import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { env } from '@/lib/env'
 import { lineClient } from '@/lib/line'
+import { requireApiSession } from '@/lib/auth/server-auth'
 
 export const dynamic = 'force-dynamic'
 
 export async function POST(req: NextRequest) {
   try {
+    const auth = await requireApiSession(req, ['SUPER_ADMIN'])
+    if (!auth.ok) return auth.response
+
     const body = await req.json()
-    const { passcode, userId, targetId, targetType, message } = body
-
-    if (passcode !== 'ev7admin') {
-      return NextResponse.json({ error: 'Unauthorized: Invalid passcode' }, { status: 401 })
-    }
-
-    if (!userId) {
-      return NextResponse.json({ error: 'Missing userId parameter' }, { status: 400 })
-    }
+    const { targetId, targetType, message } = body
 
     if (!targetId || !targetType || !message) {
       return NextResponse.json({ error: 'Missing targetId, targetType, or message' }, { status: 400 })
     }
-
-    // Check database role of the caller
-    const caller = userId === 'usr_mock_dev' ? { displayName: 'คุณ เนย (Dev Mode)', role: 'SUPER_ADMIN' } : await prisma.lineRegistration.findUnique({
-      where: { lineUserId: userId }
-    })
-
-    if (!caller || caller.role !== 'SUPER_ADMIN') {
-      return NextResponse.json({ error: 'Forbidden: Super Admin only' }, { status: 403 })
-    }
-
-    const senderName = caller.displayName || 'Super Admin'
 
     // Look up target name for logging
     let targetName = 'LINE Recipient'

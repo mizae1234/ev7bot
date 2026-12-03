@@ -2,6 +2,7 @@
 import React, { useState } from 'react'
 import useSWR from 'swr'
 import { LoginProfile } from '@/components/ui/LoginProfile'
+import { AuthGuard } from '@/components/ui/AuthGuard'
 import { CardData } from '@/components/custody/KanbanCard'
 import { KanbanColumn } from '@/components/custody/KanbanColumn'
 
@@ -22,7 +23,7 @@ interface KanbanResponse {
   }
 }
 
-export default function CustodyPage() {
+function CustodyBoardContent() {
   const { data, error, mutate, isValidating } = useSWR<KanbanResponse>('/api/vehicle-custody', fetcher)
   const [search, setSearch] = useState('')
 
@@ -160,5 +161,13 @@ export default function CustodyPage() {
         ) : null}
       </main>
     </div>
+  )
+}
+
+export default function CustodyPage() {
+  return (
+    <AuthGuard>
+      <CustodyBoardContent />
+    </AuthGuard>
   )
 }

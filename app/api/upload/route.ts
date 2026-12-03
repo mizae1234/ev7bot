@@ -1,113 +1,151 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3'
 import { getMSSQLWritePool, sql } from '@/lib/mssql'
-import { prisma } from '@/lib/prisma'
 import { env } from '@/lib/env'
+import { requireApiSession } from '@/lib/auth/server-auth'
+import { validateUploadedFile } from '@/lib/security/file-validator'
 
 export const dynamic = 'force-dynamic'
+
+const MAX_UPLOAD_FILES = 15
+
+const ALLOWED_PROCESS_TYPES = new Set([
+  'MAINTENANCE',
+  'MAINTENANCE_COMPLETED',
+  'MAINTENANCE_COMPLETE',
+  'VEHICLE_NOTES',
+])
 
 const s3Client = new S3Client({
   endpoint: env.SPACES_ENDPOINT,
   region: env.SPACES_REGION,
   credentials: {
     accessKeyId: env.SPACES_KEY,
-    secretAccessKey: env.SPACES_SECRET
-  }
+    secretAccessKey: env.SPACES_SECRET,
+  },
 })
 
 export async function POST(req: NextRequest) {
   try {
-    const formData = await req.formData()
-    const files = formData.getAll('files') as File[]
-    const processType = (formData.get('processType') as string) || 'MAINTENANCE'
-    const maintenanceId = formData.get('maintenanceId') as string
-    const lineUserId = formData.get('lineUserId') as string
+    // 1. Require authenticated employee session (no unauthenticated uploads!)
+    const auth = await requireApiSession(req)
+    if (!auth.ok) return auth.response
 
-    if (!files || files.length === 0) {
-      return NextResponse.json({ error: 'ไม่พบไฟล์ภาพที่ต้องการอัปโหลด' }, { status: 400 })
+    const dbUserId = auth.session.ev7UserId
+
+    const formData = await req.formData()
+    const files = formData.getAll('files').filter((f): f is File => f instanceof File)
+    const rawProcessType = ((formData.get('processType') as string) || 'MAINTENANCE').trim()
+    const processType = ALLOWED_PROCESS_TYPES.has(rawProcessType) ? rawProcessType : 'MAINTENANCE'
+    const maintenanceIdRaw = ((formData.get('maintenanceId') as string) || '').trim()
+
+    if (files.length === 0) {
+      return NextResponse.json({ error: 'ไม่พบไฟล์ที่ต้องการอัปโหลด' }, { status: 400 })
     }
-    if (processType !== 'VEHICLE_NOTES' && !maintenanceId) {
-      return NextResponse.json({ error: 'ไม่พบรหัสใบแจ้งซ่อม (maintenanceId)' }, { status: 400 })
+
+    if (files.length > MAX_UPLOAD_FILES) {
+      return NextResponse.json(
+        { error: `อัปโหลดได้สูงสุดครั้งละไม่เกิน ${MAX_UPLOAD_FILES} ไฟล์` },
+        { status: 400 }
+      )
     }
+
+    let parsedMaintId: number | null = null
+    if (processType !== 'VEHICLE_NOTES') {
+      parsedMaintId = parseInt(maintenanceIdRaw, 10)
+      if (!maintenanceIdRaw || isNaN(parsedMaintId) || parsedMaintId <= 0) {
+        return NextResponse.json(
+          { error: 'รหัสใบแจ้งซ่อม (maintenanceId) ไม่ถูกต้อง' },
+          { status: 400 }
+        )
+      }
+    }
+
+    // 2. Validate ALL file magic headers & sizes BEFORE touching S3 or DB
+    const validatedFiles = []
+    for (const file of files) {
+      const check = await validateUploadedFile(file, ['image', 'pdf'])
+      if (!check.ok) {
+        return NextResponse.json({ error: check.error }, { status: 400 })
+      }
+      validatedFiles.push(check.data)
+    }
+
+    const yearMonth = new Date().toISOString().slice(0, 7).replace('-', '')
 
     if (env.MOCK_MODE) {
-      console.log('[Mock Mode] Uploading files for process:', processType, maintenanceId, files.map(f => f.name))
-      const yearMonth = new Date().toISOString().slice(0, 7).replace('-', '')
       return NextResponse.json({
         success: true,
-        message: 'อัปโหลดภาพสำเร็จ (จำลองสถานะ MOCK_MODE)',
-        files: files.map(f => ({
-          fileName: `${Date.now()}_${f.name.replace(/[^a-zA-Z0-9.-]/g, '_')}`,
-          originalFileName: f.name,
-          s3Key: processType === 'VEHICLE_NOTES' 
-            ? `VehicleNotes/${yearMonth}/${Date.now()}_${f.name.replace(/[^a-zA-Z0-9.-]/g, '_')}`
-            : `Maintenance/${yearMonth}/${maintenanceId}/${Date.now()}_${f.name.replace(/[^a-zA-Z0-9.-]/g, '_')}`,
-          fileType: f.type,
-          fileSize: f.size
-        }))
+        message: 'อัปโหลดไฟล์สำเร็จ (จำลองสถานะ MOCK_MODE)',
+        files: validatedFiles.map((vf) => ({
+          fileName: vf.safeGeneratedName,
+          originalFileName: vf.sanitizedOriginalName,
+          s3Key:
+            processType === 'VEHICLE_NOTES'
+              ? `VehicleNotes/${yearMonth}/${vf.safeGeneratedName}`
+              : `Maintenance/${yearMonth}/${parsedMaintId}/${vf.safeGeneratedName}`,
+          fileType: vf.canonicalMimeType,
+          fileSize: vf.size,
+        })),
       })
     }
 
     const pool = await getMSSQLWritePool()
     if (!pool) {
-      return NextResponse.json({ error: 'ไม่สามารถเชื่อมต่อฐานข้อมูล SQL Server ได้' }, { status: 500 })
+      return NextResponse.json(
+        { error: 'ไม่สามารถเชื่อมต่อฐานข้อมูล SQL Server ได้' },
+        { status: 500 }
+      )
     }
 
-    // Resolve ev7UserId from lineUserId
-    let dbUserId = 1 // Default to 1 (System / LIFF User)
-    if (lineUserId) {
-      try {
-        const reg = await prisma.lineRegistration.findUnique({
-          where: { lineUserId }
-        })
-        if (reg?.ev7UserId) {
-          dbUserId = reg.ev7UserId
-        }
-      } catch (prismaErr) {
-        console.error('[Prisma read ev7UserId Error]', prismaErr)
+    // 3. Verify target MaintenanceItemID actually exists in DB before storing objects
+    if (parsedMaintId !== null) {
+      const checkMaint = await pool
+        .request()
+        .input('maintId', sql.Int, parsedMaintId)
+        .query(`SELECT TOP 1 MaintenanceItemID FROM dbo.EV_MaintenanceItem WHERE MaintenanceItemID = @maintId`)
+
+      if (checkMaint.recordset.length === 0) {
+        return NextResponse.json(
+          { error: 'ไม่พบใบงานซ่อมที่ระบุในระบบ' },
+          { status: 404 }
+        )
       }
     }
 
-    const yearMonth = new Date().toISOString().slice(0, 7).replace('-', '') // YYYYMM
+    // 4. Upload validated binary content with randomized UUID filenames & safe headers
     const uploadedUrls = []
+    for (const vf of validatedFiles) {
+      const key =
+        processType === 'VEHICLE_NOTES'
+          ? `VehicleNotes/${yearMonth}/${vf.safeGeneratedName}`
+          : `Maintenance/${yearMonth}/${parsedMaintId}/${vf.safeGeneratedName}`
 
-    for (const file of files) {
-      const arrayBuffer = await file.arrayBuffer()
-      const buffer = Buffer.from(arrayBuffer)
-
-      // Sanitize and construct the key path
-      const cleanFileName = file.name.replace(/[^a-zA-Z0-9.-]/g, '_')
-      let key = ''
-      if (processType === 'VEHICLE_NOTES') {
-        key = `VehicleNotes/${yearMonth}/${Date.now()}_${cleanFileName}`
-      } else {
-        key = `Maintenance/${yearMonth}/${maintenanceId}/${Date.now()}_${cleanFileName}`
-      }
-
-      // Upload to DigitalOcean Spaces
-      await s3Client.send(new PutObjectCommand({
-        Bucket: env.SPACES_BUCKET,
-        Key: key,
-        Body: buffer,
-        ContentType: file.type,
-        ACL: 'public-read'
-      }))
+      await s3Client.send(
+        new PutObjectCommand({
+          Bucket: env.SPACES_BUCKET,
+          Key: key,
+          Body: vf.buffer,
+          ContentType: vf.canonicalMimeType,
+          ContentDisposition: vf.canonicalMimeType === 'application/pdf' ? 'inline' : undefined,
+          ACL: 'public-read',
+        })
+      )
 
       uploadedUrls.push({
-        fileName: `${Date.now()}_${cleanFileName}`,
-        originalFileName: file.name,
+        fileName: vf.safeGeneratedName,
+        originalFileName: vf.sanitizedOriginalName,
         s3Key: key,
-        fileType: file.type,
-        fileSize: file.size
+        fileType: vf.canonicalMimeType,
+        fileSize: vf.size,
       })
     }
 
     if (processType === 'VEHICLE_NOTES') {
-      // Just return the uploaded files details, frontend will save them during note creation
       return NextResponse.json({
         success: true,
-        message: `อัปโหลดไฟล์สำเร็จจำนวน ${files.length} รายการ`,
-        files: uploadedUrls
+        message: `อัปโหลดไฟล์สำเร็จจำนวน ${uploadedUrls.length} รายการ`,
+        files: uploadedUrls,
       })
     }
 
@@ -119,12 +157,13 @@ export async function POST(req: NextRequest) {
         insReq.input('SK', sql.NVarChar, fileInfo.s3Key)
         insReq.input('FS', sql.Int, fileInfo.fileSize)
         insReq.input('FT', sql.NVarChar, fileInfo.fileType)
-        insReq.input('maintId', sql.Int, parseInt(maintenanceId, 10))
+        insReq.input('maintId', sql.Int, parsedMaintId)
+        insReq.input('processType', sql.NVarChar, processType)
         insReq.input('userId', sql.Int, dbUserId)
-        
+
         await insReq.query(`
           INSERT INTO dbo.FileAttachment (
-              FileName, 
+              FileName,
               OriginalFileName,
               S3Key,
               FileSize,
@@ -136,11 +175,11 @@ export async function POST(req: NextRequest) {
               CreatedDate
           )
           VALUES (
-              @FN, 
+              @FN,
               @OFN,
               @SK,
-              @FS, 
-              @FT, 
+              @FS,
+              @FT,
               @maintId,
               'MAINTENANCE_COMPLETE',
               GETDATE(),
@@ -148,29 +187,29 @@ export async function POST(req: NextRequest) {
               GETDATE()
           );
           DECLARE @NewFileID INT = SCOPE_IDENTITY();
-          
+
           INSERT INTO dbo.EV_FileAttachmentMaintenanceItem (
-              MaintenanceItemID, 
-              FileAttachmentID, 
+              MaintenanceItemID,
+              FileAttachmentID,
               ProcessType,
-              IsActive, 
+              IsActive,
               CreatedBy,
               CreatedDate
           )
           VALUES (
-              @maintId, 
-              @NewFileID, 
+              @maintId,
+              @NewFileID,
               @processType,
-              1, 
+              1,
               @userId,
               GETDATE()
           );
         `)
       }
     } else {
-      // Execute Stored Procedure passing attachments as a JSON array
-      await pool.request()
-        .input('MaintenanceItemID', sql.Int, parseInt(maintenanceId, 10))
+      await pool
+        .request()
+        .input('MaintenanceItemID', sql.Int, parsedMaintId)
         .input('AttachmentsJson', sql.NVarChar(sql.MAX), JSON.stringify(uploadedUrls))
         .input('CreateUserID', sql.Int, dbUserId)
         .execute('dbo.sp_InsertMaintenanceAttachmentsJson')
@@ -178,11 +217,14 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       success: true,
-      message: `อัปโหลดและลงทะเบียนภาพจำนวน ${files.length} รายการเรียบร้อยแล้ว`,
-      files: uploadedUrls
+      message: `อัปโหลดและลงทะเบียนภาพจำนวน ${uploadedUrls.length} รายการเรียบร้อยแล้ว`,
+      files: uploadedUrls,
     })
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('[Upload API Error]', error)
-    return NextResponse.json({ error: error.message || 'เกิดข้อผิดพลาดในการอัปโหลดรูปภาพ' }, { status: 500 })
+    return NextResponse.json(
+      { error: 'เกิดข้อผิดพลาดในการอัปโหลดไฟล์' },
+      { status: 500 }
+    )
   }
 }

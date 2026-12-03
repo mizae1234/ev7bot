@@ -2,40 +2,59 @@ import { NextRequest, NextResponse } from 'next/server'
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3'
 import { getMSSQLWritePool, sql } from '@/lib/mssql'
 import { env } from '@/lib/env'
-import { prisma } from '@/lib/prisma'
+import { requireApiSession } from '@/lib/auth/server-auth'
+import { validateUploadedFile } from '@/lib/security/file-validator'
 
 export const dynamic = 'force-dynamic'
+
+const ALLOWED_DOC_TYPES = new Set(['INSURANCE', 'ACT', 'VEHICLE_TAX', 'METER_TAX'])
 
 const s3Client = new S3Client({
   endpoint: env.SPACES_ENDPOINT,
   region: env.SPACES_REGION,
   credentials: {
     accessKeyId: env.SPACES_KEY,
-    secretAccessKey: env.SPACES_SECRET
-  }
+    secretAccessKey: env.SPACES_SECRET,
+  },
 })
 
 export async function POST(req: NextRequest) {
   try {
-    const formData = await req.formData()
-    const file = formData.get('file') as File | null
-    const vinNo = (formData.get('vinNo') as string)?.trim().toUpperCase()
-    const registerNo = (formData.get('registerNo') as string)?.trim() || null
-    const docType = (formData.get('docType') as string) || 'INSURANCE' // 'INSURANCE', 'ACT', 'VEHICLE_TAX', 'METER_TAX'
-    const lineUserId = (formData.get('lineUserId') as string) || ''
+    const auth = await requireApiSession(req)
+    if (!auth.ok) return auth.response
 
-    if (!file || !vinNo) {
+    const dbUserId = auth.session.ev7UserId
+
+    const formData = await req.formData()
+    const file = formData.get('file')
+    const vinNo = ((formData.get('vinNo') as string) || '').trim().toUpperCase()
+    const registerNo = ((formData.get('registerNo') as string) || '').trim() || null
+    const rawDocType = ((formData.get('docType') as string) || 'INSURANCE').trim().toUpperCase()
+    const docType = ALLOWED_DOC_TYPES.has(rawDocType) ? rawDocType : 'INSURANCE'
+
+    if (!(file instanceof File) || !vinNo) {
       return NextResponse.json({ error: 'กรุณาระบุไฟล์และเลขตัวถัง (VIN)' }, { status: 400 })
     }
 
-    let dbUserId = 1
-    if (lineUserId) {
-      try {
-        const reg = await prisma.lineRegistration.findUnique({ where: { lineUserId } })
-        if (reg?.ev7UserId) dbUserId = reg.ev7UserId
-      } catch (e) {
-        // fallback
-      }
+    // Validate binary magic header (allow PDF or Image for tax/policy documents)
+    const validated = await validateUploadedFile(file, ['pdf', 'image'], 20 * 1024 * 1024)
+    if (!validated.ok) {
+      return NextResponse.json({ error: validated.error }, { status: 400 })
+    }
+
+    const pool = await getMSSQLWritePool()
+    if (!pool) {
+      return NextResponse.json({ error: 'ไม่สามารถเชื่อมต่อฐานข้อมูลได้' }, { status: 500 })
+    }
+
+    // Verify VIN exists in EV_InventoryItem before storing file or inserting DB records
+    const vinCheck = await pool
+      .request()
+      .input('vinNo', sql.VarChar, vinNo)
+      .query(`SELECT TOP 1 VinNo FROM dbo.EV_InventoryItem WHERE VinNo = @vinNo AND IsActive = 1`)
+
+    if (vinCheck.recordset.length === 0) {
+      return NextResponse.json({ error: 'ไม่พบเลขตัวถัง (VIN) นี้ในระบบ' }, { status: 404 })
     }
 
     const yearMonth = new Date().toISOString().slice(0, 7).replace('-', '')
@@ -44,28 +63,20 @@ export async function POST(req: NextRequest) {
     else if (docType === 'VEHICLE_TAX') folder = 'Tax'
     else if (docType === 'METER_TAX') folder = 'Meter'
 
-    const cleanFileName = file.name.replace(/[^a-zA-Z0-9.-]/g, '_')
-    const s3Key = `Policies/${folder}/${yearMonth}/${Date.now()}_${cleanFileName}`
+    const s3Key = `Policies/${folder}/${yearMonth}/${validated.data.safeGeneratedName}`
 
     if (!env.MOCK_MODE) {
-      const arrayBuffer = await file.arrayBuffer()
-      const buffer = Buffer.from(arrayBuffer)
-
-      await s3Client.send(new PutObjectCommand({
-        Bucket: env.SPACES_BUCKET,
-        Key: s3Key,
-        Body: buffer,
-        ContentType: file.type || 'application/pdf',
-        ACL: 'public-read'
-      }))
+      await s3Client.send(
+        new PutObjectCommand({
+          Bucket: env.SPACES_BUCKET,
+          Key: s3Key,
+          Body: validated.data.buffer,
+          ContentType: validated.data.canonicalMimeType,
+          ACL: 'public-read',
+        })
+      )
     }
 
-    const pool = await getMSSQLWritePool()
-    if (!pool) {
-      return NextResponse.json({ error: 'ไม่สามารถเชื่อมต่อฐานข้อมูลได้' }, { status: 500 })
-    }
-
-    // Update dbo.EV_Policy for the specific docType
     const upReq = pool.request()
     upReq.input('vinNo', sql.VarChar, vinNo)
     upReq.input('registerNo', sql.VarChar, registerNo)
@@ -110,16 +121,15 @@ export async function POST(req: NextRequest) {
       END
     `)
 
-    // Also insert Audit Log in dbo.EV_PolicyLog
     const logReq = pool.request()
     logReq.input('vinNo', sql.VarChar, vinNo)
     logReq.input('registerNo', sql.VarChar, registerNo)
     logReq.input('docType', sql.VarChar, docType)
     logReq.input('policyType', sql.VarChar, policyType)
     logReq.input('policyTypeName', sql.NVarChar, policyTypeName)
-    logReq.input('originalFileName', sql.NVarChar, file.name)
+    logReq.input('originalFileName', sql.NVarChar, validated.data.sanitizedOriginalName)
     logReq.input('filePath', sql.VarChar, s3Key)
-    logReq.input('fileSize', sql.BigInt, file.size)
+    logReq.input('fileSize', sql.BigInt, validated.data.size)
     logReq.input('uploadSource', sql.VarChar, 'SINGLE_MANUAL_UPLOAD')
     logReq.input('userId', sql.Int, dbUserId)
 
@@ -133,18 +143,23 @@ export async function POST(req: NextRequest) {
       );
     `)
 
-    const cdnUrl = process.env.NEXT_PUBLIC_SPACES_CDN_URL || 'https://space-ev7tracking-prod.sgp1.digitaloceanspaces.com'
+    const cdnUrl =
+      process.env.NEXT_PUBLIC_SPACES_CDN_URL ||
+      'https://space-ev7tracking-prod.sgp1.digitaloceanspaces.com'
     const fullUrl = s3Key.startsWith('http') ? s3Key : `${cdnUrl}/${s3Key}`
 
     return NextResponse.json({
       success: true,
       filePath: s3Key,
       fileUrl: fullUrl,
-      fileName: file.name,
-      docType
+      fileName: validated.data.sanitizedOriginalName,
+      docType,
     })
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('[Upload Single Policy Error]', error)
-    return NextResponse.json({ error: error.message || 'เกิดข้อผิดพลาดในการอัปโหลดไฟล์' }, { status: 500 })
+    return NextResponse.json(
+      { error: 'เกิดข้อผิดพลาดในการอัปโหลดไฟล์' },
+      { status: 500 }
+    )
   }
 }

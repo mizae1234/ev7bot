@@ -24,62 +24,84 @@ export function AuthGuard({ children }: AuthGuardProps) {
       try {
         if (typeof window === 'undefined') return
 
-        const hostname = window.location.hostname
-        const isLocalOrDev =
-          hostname === 'localhost' ||
-          hostname === '127.0.0.1' ||
-          hostname.endsWith('.local') ||
-          hostname.startsWith('192.168.') ||
-          hostname.startsWith('10.') ||
-          hostname.startsWith('172.') ||
-          hostname.includes('ngrok') ||
-          hostname.includes('trycloudflare.com')
+        // 1. Verify active HttpOnly server session cookie first (fast & authoritative)
+        const sessionCheck = await fetch('/api/auth/session', {
+          method: 'GET',
+          cache: 'no-store',
+          credentials: 'same-origin',
+        })
 
-        // 1. In local / dev mode, seed mock profile if not present and auto-login
-        if (isLocalOrDev) {
-          const cached = localStorage.getItem('liff_profile')
-          if (!cached) {
+        if (sessionCheck.ok) {
+          const data = await sessionCheck.json()
+          if (data?.authenticated && data?.user) {
+            // Ensure localStorage display profile stays synced for UI components
+            const existingRaw = localStorage.getItem('liff_profile')
+            let existingPic = ''
+            if (existingRaw) {
+              try {
+                existingPic = JSON.parse(existingRaw)?.pictureUrl || ''
+              } catch {
+                // ignore
+              }
+            }
             localStorage.setItem(
               'liff_profile',
               JSON.stringify({
-                userId: 'usr_mock_dev',
-                displayName: 'คุณ เนย (Dev Mode)',
-                pictureUrl: '',
-                statusMessage: 'Developer Local Testing',
+                userId: data.user.lineUserId,
+                displayName: data.user.displayName,
+                pictureUrl: existingPic,
+                ev7UserId: data.user.ev7UserId,
+                role: data.user.role,
               })
             )
-          }
-          if (active) {
-            setAuthenticated(true)
-            setLoading(false)
-          }
-          return
-        }
-
-        // 2. Check cached profile in localStorage (instant authorization)
-        const cached = localStorage.getItem('liff_profile')
-        if (cached) {
-          try {
-            const parsed = JSON.parse(cached)
-            if (parsed && parsed.userId) {
-              if (active) {
-                setAuthenticated(true)
-                setLoading(false)
-              }
-              return
+            if (active) {
+              setAuthenticated(true)
+              setLoading(false)
             }
-          } catch {
-            // Invalid cache, continue with LIFF check
+            return
           }
         }
 
-        // 3. Initialize LIFF with 5-second timeout to prevent infinite hanging
-        const timeoutPromise = new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('การเชื่อมต่อกับ LINE หมดเวลา (Timeout)')), 5000)
+        // 2. Strictly in local development (`NODE_ENV === 'development'` on localhost),
+        //    request a server-minted local dev session cookie.
+        const hostname = window.location.hostname
+        const isStrictLocalhost =
+          process.env.NODE_ENV === 'development' &&
+          (hostname === 'localhost' || hostname === '127.0.0.1')
+
+        if (isStrictLocalhost) {
+          const devRes = await fetch('/api/auth/session', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ devLocalLogin: true }),
+          })
+          if (devRes.ok) {
+            const devData = await devRes.json()
+            localStorage.setItem(
+              'liff_profile',
+              JSON.stringify({
+                userId: devData.user.lineUserId,
+                displayName: devData.user.displayName,
+                pictureUrl: '',
+                ev7UserId: devData.user.ev7UserId,
+                role: devData.user.role,
+              })
+            )
+            if (active) {
+              setAuthenticated(true)
+              setLoading(false)
+            }
+            return
+          }
+        }
+
+        // 3. No valid server cookie yet — attempt silent exchange via active LINE LIFF SDK token
+        const timeoutPromise = new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('การเชื่อมต่อกับ LINE หมดเวลา (Timeout)')), 6000)
         )
 
-        const liffAuthPromise = (async () => {
-          const configRes = await fetch('/api/config')
+        const liffExchangePromise = (async () => {
+          const configRes = await fetch('/api/config', { cache: 'no-store' })
           if (!configRes.ok) {
             throw new Error('ไม่สามารถดึงการตั้งค่า LINE LIFF ได้')
           }
@@ -94,62 +116,66 @@ export function AuthGuard({ children }: AuthGuardProps) {
           if (!liff.id) {
             await liff.init({ liffId })
           }
-
           if (!active) return
 
-          if (liff.isLoggedIn()) {
-            // Check friendship status
-            try {
-              const friendship = await liff.getFriendship()
-              if (!friendship.friendFlag) {
-                console.log('[AuthGuard] User logged in but not a friend. Redirecting to LIFF page...')
-                const currentPath = window.location.pathname + window.location.search
-                router.replace(`/liff?path=${encodeURIComponent(currentPath)}`)
-                return
-              }
-            } catch (friendErr) {
-              console.warn('[AuthGuard] Friendship check warning:', friendErr)
-            }
+          const currentPath = window.location.pathname + window.location.search
 
-            const profile = await liff.getProfile()
-            localStorage.setItem(
-              'liff_profile',
-              JSON.stringify({
-                userId: profile.userId,
-                displayName: profile.displayName,
-                pictureUrl: profile.pictureUrl,
-                statusMessage: profile.statusMessage,
-              })
-            )
-            if (active) {
-              setAuthenticated(true)
-              setLoading(false)
-            }
-          } else {
-            // Redirect to /liff login flow
-            const currentPath = window.location.pathname + window.location.search
+          if (!liff.isLoggedIn()) {
+            localStorage.removeItem('liff_profile')
             router.replace(`/liff?path=${encodeURIComponent(currentPath)}`)
+            return
+          }
+
+          const accessToken = liff.getAccessToken()
+          if (!accessToken) {
+            localStorage.removeItem('liff_profile')
+            router.replace(`/liff?path=${encodeURIComponent(currentPath)}`)
+            return
+          }
+
+          const exchangeRes = await fetch('/api/auth/session', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ accessToken }),
+          })
+
+          const exchangeData = await exchangeRes.json().catch(() => ({}))
+
+          if (!exchangeRes.ok) {
+            localStorage.removeItem('liff_profile')
+            throw new Error(exchangeData.error || 'บัญชีของคุณไม่มีสิทธิ์เข้าใช้งานระบบ')
+          }
+
+          if (exchangeData.needsRegistration || !exchangeData.authenticated) {
+            router.replace(`/liff/register?path=${encodeURIComponent(currentPath)}`)
+            return
+          }
+
+          const profile = await liff.getProfile().catch(() => null)
+          localStorage.setItem(
+            'liff_profile',
+            JSON.stringify({
+              userId: exchangeData.user.lineUserId,
+              displayName: exchangeData.user.displayName,
+              pictureUrl: profile?.pictureUrl || '',
+              ev7UserId: exchangeData.user.ev7UserId,
+              role: exchangeData.user.role,
+            })
+          )
+
+          if (active) {
+            setAuthenticated(true)
+            setLoading(false)
           }
         })()
 
-        await Promise.race([liffAuthPromise, timeoutPromise])
-      } catch (err: any) {
+        await Promise.race([liffExchangePromise, timeoutPromise])
+      } catch (err: unknown) {
         console.error('[AuthGuard Error]', err)
         if (active) {
-          // If we have cached profile, let user in despite network/liff error
-          const fallbackCached = localStorage.getItem('liff_profile')
-          if (fallbackCached) {
-            try {
-              const parsed = JSON.parse(fallbackCached)
-              if (parsed && parsed.userId) {
-                setAuthenticated(true)
-                setLoading(false)
-                return
-              }
-            } catch {}
-          }
-
-          setAuthError(err.message || 'เกิดข้อผิดพลาดในการตรวจสอบสิทธิ์')
+          setAuthError(
+            err instanceof Error ? err.message : 'เกิดข้อผิดพลาดในการตรวจสอบสิทธิ์เข้าสู่ระบบ'
+          )
           setLoading(false)
         }
       }
@@ -167,14 +193,17 @@ export function AuthGuard({ children }: AuthGuardProps) {
       <div className="min-h-screen bg-gradient-to-br from-zinc-50 via-white to-emerald-50/30 flex items-center justify-center p-4">
         <div className="text-center space-y-4 max-w-sm">
           <div className="w-12 h-12 border-4 border-emerald-500 border-t-transparent rounded-full animate-spin mx-auto" />
-          <p className="text-sm text-zinc-600 font-medium animate-pulse">กำลังตรวจสอบสิทธิ์เข้าใช้งาน...</p>
+          <p className="text-sm text-zinc-600 font-medium animate-pulse">
+            กำลังตรวจสอบสิทธิ์เข้าใช้งาน...
+          </p>
         </div>
       </div>
     )
   }
 
   if (!authenticated) {
-    const currentPath = typeof window !== 'undefined' ? window.location.pathname + window.location.search : '/'
+    const currentPath =
+      typeof window !== 'undefined' ? window.location.pathname + window.location.search : '/'
     return (
       <div className="min-h-screen bg-gradient-to-br from-zinc-50 via-white to-emerald-50/30 flex items-center justify-center p-4">
         <div className="bg-white p-6 sm:p-8 rounded-3xl shadow-xl border border-slate-200 text-center max-w-md w-full space-y-4">
@@ -182,7 +211,7 @@ export function AuthGuard({ children }: AuthGuardProps) {
             🔒
           </div>
           <div className="space-y-1">
-            <h3 className="text-base font-bold text-slate-800">จำเป็นต้องเข้าสู่ระบบ</h3>
+            <h3 className="text-base font-bold text-slate-800">จำเป็นต้องยืนยันสิทธิ์เข้าใช้งาน</h3>
             <p className="text-xs text-slate-500">
               {authError || 'กรุณาเข้าสู่ระบบผ่าน LINE เพื่อยืนยันสิทธิ์การเข้าใช้งานหน้านี้'}
             </p>

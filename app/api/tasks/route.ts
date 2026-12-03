@@ -1,32 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
+import { requireApiSession } from '@/lib/auth/server-auth'
 
 export const dynamic = 'force-dynamic'
 
 export async function GET(req: NextRequest) {
   try {
+    // Per AGENTS.md TASK_NOTES_PERMISSIONS: restricted strictly to ADMIN or SUPER_ADMIN
+    const auth = await requireApiSession(req, ['ADMIN', 'SUPER_ADMIN'])
+    if (!auth.ok) return auth.response
+
     const searchParams = req.nextUrl.searchParams
-    const passcode = searchParams.get('passcode')
-    const userId = searchParams.get('userId')
 
-    if (passcode !== 'ev7admin') {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
-
-    if (!userId) {
-      return NextResponse.json({ error: 'Missing userId parameter' }, { status: 400 })
-    }
-
-    // Check database role of caller
-    const caller = userId === 'usr_mock_dev' ? { role: 'SUPER_ADMIN' } : await prisma.lineRegistration.findUnique({
-      where: { lineUserId: userId }
-    })
-
-    if (!caller || (caller.role !== 'USER' && caller.role !== 'ADMIN' && caller.role !== 'SUPER_ADMIN')) {
-      return NextResponse.json({ error: 'Forbidden: Insufficient permissions' }, { status: 403 })
-    }
-
-    // Direct fetch by single ID if provided
     const targetIdStr = searchParams.get('id')
     if (targetIdStr) {
       const targetId = parseInt(targetIdStr, 10)
@@ -36,13 +21,13 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    const page = parseInt(searchParams.get('page') || '1')
-    const limit = parseInt(searchParams.get('limit') || '20')
+    const page = parseInt(searchParams.get('page') || '1', 10)
+    const limit = parseInt(searchParams.get('limit') || '20', 10)
     const search = searchParams.get('search') || ''
     const status = searchParams.get('status') || 'all'
 
     const skip = (page - 1) * limit
-    const where: any = {}
+    const where: Record<string, unknown> = {}
 
     if (status !== 'all') {
       where.status = status
@@ -52,22 +37,20 @@ export async function GET(req: NextRequest) {
       where.OR = [
         { assigneeName: { contains: search, mode: 'insensitive' } },
         { taskDetail: { contains: search, mode: 'insensitive' } },
-        { vehicleRef: { contains: search, mode: 'insensitive' } }
+        { vehicleRef: { contains: search, mode: 'insensitive' } },
       ]
     }
 
     const [tasks, total, pendingCount, completedCount] = await Promise.all([
       prisma.taskNote.findMany({
         where,
-        orderBy: [
-          { createdAt: 'desc' }
-        ],
+        orderBy: [{ createdAt: 'desc' }],
         skip,
-        take: limit
+        take: limit,
       }),
       prisma.taskNote.count({ where }),
       prisma.taskNote.count({ where: { status: 'PENDING' } }),
-      prisma.taskNote.count({ where: { status: 'COMPLETED' } })
+      prisma.taskNote.count({ where: { status: 'COMPLETED' } }),
     ])
 
     return NextResponse.json({
@@ -79,8 +62,8 @@ export async function GET(req: NextRequest) {
       summary: {
         pending: pendingCount,
         completed: completedCount,
-        total: pendingCount + completedCount
-      }
+        total: pendingCount + completedCount,
+      },
     })
   } catch (error) {
     console.error('[Tasks API GET Error]', error)
@@ -90,30 +73,24 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    const auth = await requireApiSession(req, ['ADMIN', 'SUPER_ADMIN'])
+    if (!auth.ok) return auth.response
+
     const body = await req.json()
-    const { passcode, userId, vehicleRef, assigneeName, taskDetail, dueDate, alertTarget, groupId, assigneeLineUserId } = body
-
-    if (passcode !== 'ev7admin') {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
-
-    if (!userId) {
-      return NextResponse.json({ error: 'Missing userId parameter' }, { status: 400 })
-    }
-
-    const caller = userId === 'usr_mock_dev' ? { role: 'SUPER_ADMIN', displayName: 'Developer' } : await prisma.lineRegistration.findUnique({
-      where: { lineUserId: userId }
-    })
-
-    if (!caller || (caller.role !== 'ADMIN' && caller.role !== 'SUPER_ADMIN')) {
-      return NextResponse.json({ error: 'Forbidden: Admins only' }, { status: 403 })
-    }
+    const {
+      vehicleRef,
+      assigneeName,
+      taskDetail,
+      dueDate,
+      alertTarget,
+      groupId,
+      assigneeLineUserId,
+    } = body
 
     if (!taskDetail) {
       return NextResponse.json({ error: 'Missing taskDetail' }, { status: 400 })
     }
 
-    // Resolve assigneeLineUserId from assigneeName if not provided and it's not the default placeholder
     let resolvedLineUserId = assigneeLineUserId || null
     if (!resolvedLineUserId && assigneeName && assigneeName !== 'ยังไม่ทราบผู้รับผิดชอบ') {
       try {
@@ -122,9 +99,9 @@ export async function POST(req: NextRequest) {
             isActive: true,
             displayName: {
               contains: assigneeName,
-              mode: 'insensitive'
-            }
-          }
+              mode: 'insensitive',
+            },
+          },
         })
         if (matchedUser) {
           resolvedLineUserId = matchedUser.lineUserId
@@ -140,13 +117,13 @@ export async function POST(req: NextRequest) {
         assigneeName: assigneeName || 'ยังไม่ทราบผู้รับผิดชอบ',
         taskDetail,
         dueDate: dueDate ? new Date(dueDate) : null,
-        createUserId: userId,
-        createUserName: caller.displayName || null,
+        createUserId: auth.session.lineUserId,
+        createUserName: auth.session.displayName || null,
         status: 'PENDING',
         alertTarget: alertTarget || 'NONE',
         groupId: groupId || null,
-        assigneeLineUserId: resolvedLineUserId
-      }
+        assigneeLineUserId: resolvedLineUserId,
+      },
     })
 
     return NextResponse.json({ success: true, task })
@@ -158,32 +135,29 @@ export async function POST(req: NextRequest) {
 
 export async function PATCH(req: NextRequest) {
   try {
+    const auth = await requireApiSession(req, ['ADMIN', 'SUPER_ADMIN'])
+    if (!auth.ok) return auth.response
+
     const body = await req.json()
-    const { id, action, passcode, userId, vehicleRef, assigneeName, taskDetail, dueDate, alertTarget, groupId, assigneeLineUserId } = body
+    const {
+      id,
+      action,
+      vehicleRef,
+      assigneeName,
+      taskDetail,
+      dueDate,
+      alertTarget,
+      groupId,
+      assigneeLineUserId,
+    } = body
 
-    if (passcode !== 'ev7admin') {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
-
-    if (!userId) {
-      return NextResponse.json({ error: 'Missing userId parameter' }, { status: 400 })
-    }
-
-    const caller = userId === 'usr_mock_dev' ? { role: 'SUPER_ADMIN' } : await prisma.lineRegistration.findUnique({
-      where: { lineUserId: userId }
-    })
-
-    if (!caller || (caller.role !== 'ADMIN' && caller.role !== 'SUPER_ADMIN')) {
-      return NextResponse.json({ error: 'Forbidden: Admins only' }, { status: 403 })
-    }
-
-    const taskId = parseInt(id)
+    const taskId = parseInt(String(id), 10)
     if (isNaN(taskId)) {
       return NextResponse.json({ error: 'Invalid Task ID' }, { status: 400 })
     }
 
     const task = await prisma.taskNote.findUnique({
-      where: { id: taskId }
+      where: { id: taskId },
     })
 
     if (!task) {
@@ -195,12 +169,13 @@ export async function PATCH(req: NextRequest) {
         where: { id: taskId },
         data: {
           status: 'COMPLETED',
-          completedAt: new Date()
-        }
+          completedAt: new Date(),
+        },
       })
       return NextResponse.json({ success: true, task: updated })
-    } else if (action === 'edit') {
-      // Resolve assigneeLineUserId from assigneeName if not provided and it's not the default placeholder
+    }
+
+    if (action === 'edit') {
       let resolvedLineUserId = assigneeLineUserId || null
       if (!resolvedLineUserId && assigneeName && assigneeName !== 'ยังไม่ทราบผู้รับผิดชอบ') {
         try {
@@ -209,9 +184,9 @@ export async function PATCH(req: NextRequest) {
               isActive: true,
               displayName: {
                 contains: assigneeName,
-                mode: 'insensitive'
-              }
-            }
+                mode: 'insensitive',
+              },
+            },
           })
           if (matchedUser) {
             resolvedLineUserId = matchedUser.lineUserId
@@ -230,13 +205,13 @@ export async function PATCH(req: NextRequest) {
           dueDate: dueDate ? new Date(dueDate) : null,
           alertTarget: alertTarget || 'NONE',
           groupId: groupId || null,
-          assigneeLineUserId: resolvedLineUserId
-        }
+          assigneeLineUserId: resolvedLineUserId,
+        },
       })
       return NextResponse.json({ success: true, task: updated })
-    } else {
-      return NextResponse.json({ error: 'Invalid action' }, { status: 400 })
     }
+
+    return NextResponse.json({ error: 'Invalid action' }, { status: 400 })
   } catch (error) {
     console.error('[Tasks API PATCH Error]', error)
     return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 })
@@ -245,25 +220,12 @@ export async function PATCH(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
-    const searchParams = req.nextUrl.searchParams
-    const passcode = searchParams.get('passcode')
-    const userId = searchParams.get('userId')
-    const idStr = searchParams.get('id')
+    const auth = await requireApiSession(req, ['ADMIN', 'SUPER_ADMIN'])
+    if (!auth.ok) return auth.response
 
-    if (passcode !== 'ev7admin') {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
-
-    if (!userId || !idStr) {
-      return NextResponse.json({ error: 'Missing parameters' }, { status: 400 })
-    }
-
-    const caller = userId === 'usr_mock_dev' ? { role: 'SUPER_ADMIN' } : await prisma.lineRegistration.findUnique({
-      where: { lineUserId: userId }
-    })
-
-    if (!caller || (caller.role !== 'ADMIN' && caller.role !== 'SUPER_ADMIN')) {
-      return NextResponse.json({ error: 'Forbidden: Admins only' }, { status: 403 })
+    const idStr = req.nextUrl.searchParams.get('id')
+    if (!idStr) {
+      return NextResponse.json({ error: 'Missing id parameter' }, { status: 400 })
     }
 
     const taskId = parseInt(idStr, 10)
@@ -272,7 +234,7 @@ export async function DELETE(req: NextRequest) {
     }
 
     await prisma.taskNote.delete({
-      where: { id: taskId }
+      where: { id: taskId },
     })
 
     return NextResponse.json({ success: true })

@@ -3,10 +3,19 @@
 import { useEffect, useState, Suspense } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 
+function sanitizeInternalPath(raw: string | null): string {
+  if (!raw) return '/dashboard'
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.includes('\\')) {
+    return '/dashboard'
+  }
+  return trimmed
+}
+
 function LiffContent() {
   const router = useRouter()
   const searchParams = useSearchParams()
-  
+
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [isFriend, setIsFriend] = useState<boolean>(true)
@@ -16,7 +25,7 @@ function LiffContent() {
 
     const initLiff = async () => {
       try {
-        const configRes = await fetch('/api/config')
+        const configRes = await fetch('/api/config', { cache: 'no-store' })
         if (!configRes.ok) {
           throw new Error('Failed to fetch LIFF configuration from server')
         }
@@ -29,72 +38,63 @@ function LiffContent() {
         const liffModule = await import('@line/liff')
         const liff = liffModule.default
 
-        console.log('[LIFF] Initializing with ID:', liffId)
         await liff.init({ liffId })
-
         if (!active) return
 
-        // Authenticate
         if (!liff.isLoggedIn()) {
-          console.log('[LIFF] User not logged in, redirecting to login...')
           liff.login({ redirectUri: window.location.href })
           return
         }
 
-        // Check Friendship Status
-        console.log('[LIFF] Checking friendship status...')
         const friendship = await liff.getFriendship()
         if (!friendship.friendFlag) {
-          console.log('[LIFF] User has not added OA as friend')
           setIsFriend(false)
           setLoading(false)
           return
         }
 
-        // Get Profile details
-        console.log('[LIFF] Fetching profile...')
+        const accessToken = liff.getAccessToken()
+        if (!accessToken) {
+          liff.login({ redirectUri: window.location.href })
+          return
+        }
+
         const profile = await liff.getProfile()
 
-        // Cache profile in localStorage for other dashboard pages
-        try {
-          localStorage.setItem('liff_profile', JSON.stringify({
-            userId: profile.userId,
-            displayName: profile.displayName,
-            pictureUrl: profile.pictureUrl,
-            statusMessage: profile.statusMessage,
-          }))
-        } catch (e) {
-          console.error('[LIFF] Failed to save profile to localStorage:', e)
-        }
-
-        // Register in PostgreSQL
-        console.log('[LIFF] Registering profile in DB...')
-        const res = await fetch('/api/liff/register', {
+        // Exchange real LINE Access Token for a server-verified HttpOnly session cookie
+        const sessionRes = await fetch('/api/auth/session', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            userId: profile.userId,
-            displayName: profile.displayName,
-            pictureUrl: profile.pictureUrl,
-            statusMessage: profile.statusMessage,
-          }),
+          body: JSON.stringify({ accessToken }),
         })
 
-        let registration: any = null
-        if (res.ok) {
-          const data = await res.json()
-          registration = data.registration
+        const sessionData = await sessionRes.json().catch(() => ({}))
+        if (!sessionRes.ok) {
+          throw new Error(sessionData.error || 'ไม่สามารถยืนยันตัวตนเข้าสู่ระบบได้')
         }
 
-        // Check if user is mapped to ev7UserId
-        const rawTarget = searchParams.get('path') || '/dashboard'
-        const redirectTarget = rawTarget.startsWith('/') ? rawTarget : `/${rawTarget}`
-        if (!registration || !registration.ev7UserId) {
-          console.log('[LIFF] User has no linked ev7UserId. Redirecting to registration page...')
+        try {
+          localStorage.setItem(
+            'liff_profile',
+            JSON.stringify({
+              userId: profile.userId,
+              displayName: profile.displayName,
+              pictureUrl: profile.pictureUrl,
+              statusMessage: profile.statusMessage,
+              ev7UserId: sessionData.user?.ev7UserId,
+              role: sessionData.user?.role,
+            })
+          )
+        } catch (storageErr) {
+          console.error('[LIFF] Failed to cache profile in localStorage:', storageErr)
+        }
+
+        const redirectTarget = sanitizeInternalPath(searchParams.get('path'))
+
+        if (sessionData.needsRegistration || !sessionData.authenticated) {
           router.replace(`/liff/register?path=${encodeURIComponent(redirectTarget)}`)
         } else {
-          console.log('[LIFF] Registration complete. Redirecting to:', redirectTarget)
-          router.replace(encodeURI(redirectTarget))
+          router.replace(redirectTarget)
         }
       } catch (err) {
         console.error('[LIFF Error]', err)
@@ -121,72 +121,79 @@ function LiffContent() {
       } else {
         window.close()
       }
-    } catch (err) {
-      console.error('Failed to close window:', err)
+    } catch {
+      window.close()
     }
   }
 
-  if (loading) {
-    return (
-      <div className="text-center space-y-4">
-        <div className="w-12 h-12 border-4 border-emerald-500 border-t-transparent rounded-full animate-spin mx-auto" />
-        <p className="text-sm text-zinc-500 font-medium animate-pulse">กำลังตรวจสอบสิทธิ์ผ่าน LINE...</p>
-      </div>
-    )
-  }
+  return (
+    <div className="min-h-screen bg-zinc-50 dark:bg-zinc-950 flex flex-col items-center justify-center p-6 text-center">
+      {loading && !error && (
+        <div className="space-y-4">
+          <div className="w-12 h-12 border-4 border-indigo-500 border-t-transparent rounded-full animate-spin mx-auto" />
+          <p className="text-zinc-600 dark:text-zinc-400 font-medium animate-pulse">
+            กำลังเชื่อมต่อกับระบบ LINE และยืนยันสิทธิ์...
+          </p>
+        </div>
+      )}
 
-  if (error) {
-    return (
-      <div className="text-center space-y-4 max-w-sm px-4">
-        <div className="text-5xl">⚠️</div>
-        <h2 className="text-lg font-bold text-zinc-800">เกิดข้อผิดพลาดในการเชื่อมต่อ</h2>
-        <p className="text-sm text-zinc-500 bg-red-50 p-3 rounded-xl border border-red-100 font-mono text-left break-all text-xs">
-          {error}
-        </p>
-        <button
-          onClick={() => window.location.reload()}
-          className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-semibold py-2.5 px-4 rounded-xl transition-colors text-sm shadow-sm"
-        >
-          ลองใหม่อีกครั้ง
-        </button>
-      </div>
-    )
-  }
+      {!loading && !isFriend && (
+        <div className="max-w-md bg-white dark:bg-zinc-900 p-8 rounded-2xl shadow-lg border border-zinc-200 dark:border-zinc-800 space-y-6">
+          <div className="w-16 h-16 bg-amber-100 text-amber-600 dark:bg-amber-900/30 dark:text-amber-400 rounded-full flex items-center justify-center mx-auto text-3xl">
+            👋
+          </div>
+          <div className="space-y-2">
+            <h2 className="text-xl font-bold text-zinc-900 dark:text-zinc-100">
+              กรุณาเพิ่มเพื่อนก่อนใช้งาน
+            </h2>
+            <p className="text-sm text-zinc-500 dark:text-zinc-400 leading-relaxed">
+              คุณจำเป็นต้องเพิ่มเพื่อน (Add Friend) กับบัญชี LINE Official Account ของเราก่อน จึงจะสามารถเข้าดูข้อมูลบนแดชบอร์ดและรับการแจ้งเตือนได้
+            </p>
+          </div>
+          <div className="pt-2">
+            <button
+              onClick={handleClose}
+              className="w-full py-2.5 px-4 bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-900 font-medium rounded-xl transition cursor-pointer"
+            >
+              ปิดหน้าต่างเพื่อไปเพิ่มเพื่อน
+            </button>
+          </div>
+        </div>
+      )}
 
-  if (!isFriend) {
-    return (
-      <div className="text-center space-y-4 max-w-sm px-6">
-        <div className="text-5xl">🧈🤖</div>
-        <h2 className="text-lg font-bold text-zinc-800">กรุณาเพิ่มเพื่อนก่อนใช้งาน</h2>
-        <p className="text-sm text-zinc-500">
-          เพื่อเข้าถึงข้อมูลรายละเอียดรถกรุณาแอดไลน์และเพิ่มเพื่อนบอท **Butter** ใน LINE ก่อนนะคะ 💛
-        </p>
-        <div className="pt-2">
+      {error && (
+        <div className="max-w-md bg-white dark:bg-zinc-900 p-8 rounded-2xl shadow-lg border border-rose-200 dark:border-rose-900/50 space-y-4">
+          <div className="w-12 h-12 bg-rose-100 text-rose-600 dark:bg-rose-900/30 dark:text-rose-400 rounded-full flex items-center justify-center mx-auto text-xl font-bold">
+            !
+          </div>
+          <h2 className="text-lg font-bold text-rose-600 dark:text-rose-400">
+            เกิดข้อผิดพลาดในการยืนยันสิทธิ์
+          </h2>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400 break-words font-mono bg-zinc-100 dark:bg-zinc-950 p-3 rounded-lg">
+            {error}
+          </p>
           <button
-            onClick={handleClose}
-            className="w-full bg-zinc-800 hover:bg-zinc-900 text-white font-semibold py-2.5 px-4 rounded-xl transition-colors text-sm shadow-sm"
+            onClick={() => window.location.reload()}
+            className="w-full mt-2 py-2 px-4 bg-zinc-200 hover:bg-zinc-300 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-200 text-sm font-medium rounded-xl transition cursor-pointer"
           >
-            ตกลง (ปิดหน้าจอนี้)
+            ลองใหม่อีกครั้ง
           </button>
         </div>
-      </div>
-    )
-  }
-
-  return null
+      )}
+    </div>
+  )
 }
 
 export default function LiffPage() {
   return (
-    <div className="min-h-screen bg-gradient-to-br from-zinc-50 via-white to-emerald-50/30 flex items-center justify-center">
-      <Suspense fallback={
-        <div className="text-center space-y-4">
-          <div className="w-12 h-12 border-4 border-emerald-500 border-t-transparent rounded-full animate-spin mx-auto" />
-          <p className="text-sm text-zinc-500 font-medium">กำลังเตรียมโหลดข้อมูล...</p>
+    <Suspense
+      fallback={
+        <div className="min-h-screen bg-zinc-50 dark:bg-zinc-950 flex flex-col items-center justify-center p-6 text-center">
+          <div className="w-12 h-12 border-4 border-indigo-500 border-t-transparent rounded-full animate-spin mx-auto" />
         </div>
-      }>
-        <LiffContent />
-      </Suspense>
-    </div>
+      }
+    >
+      <LiffContent />
+    </Suspense>
   )
 }

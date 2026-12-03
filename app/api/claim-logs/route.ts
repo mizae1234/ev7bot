@@ -19,26 +19,11 @@ async function pushMessage(userId: string, message: string) {
 
 export async function GET(req: NextRequest) {
   try {
+    const { requireApiSession } = await import('@/lib/auth/server-auth')
+    const auth = await requireApiSession(req)
+    if (!auth.ok) return auth.response
+
     const searchParams = req.nextUrl.searchParams
-    const passcode = searchParams.get('passcode')
-    const userId = searchParams.get('userId')
-
-    if (passcode !== 'ev7admin') {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
-
-    if (!userId) {
-      return NextResponse.json({ error: 'Missing userId parameter' }, { status: 400 })
-    }
-
-    // Check database role of caller
-    const caller = userId === 'usr_mock_dev' ? { role: 'SUPER_ADMIN' } : await prisma.lineRegistration.findUnique({
-      where: { lineUserId: userId }
-    })
-
-    if (!caller || (caller.role !== 'USER' && caller.role !== 'ADMIN' && caller.role !== 'SUPER_ADMIN')) {
-      return NextResponse.json({ error: 'Forbidden: Access denied' }, { status: 403 })
-    }
 
     const page = parseInt(searchParams.get('page') || '1')
     const limit = parseInt(searchParams.get('limit') || '20')
@@ -97,25 +82,12 @@ export async function GET(req: NextRequest) {
 
 export async function PATCH(req: NextRequest) {
   try {
+    const { requireApiSession } = await import('@/lib/auth/server-auth')
+    const auth = await requireApiSession(req)
+    if (!auth.ok) return auth.response
+
     const body = await req.json()
-    const { id, action, passcode, userId } = body
-
-    if (passcode !== 'ev7admin') {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
-
-    if (!userId) {
-      return NextResponse.json({ error: 'Missing userId parameter' }, { status: 400 })
-    }
-
-    // Check database role of caller
-    const caller = userId === 'usr_mock_dev' ? { role: 'SUPER_ADMIN' } : await prisma.lineRegistration.findUnique({
-      where: { lineUserId: userId }
-    })
-
-    if (!caller || (caller.role !== 'USER' && caller.role !== 'ADMIN' && caller.role !== 'SUPER_ADMIN')) {
-      return NextResponse.json({ error: 'Forbidden: Access denied' }, { status: 403 })
-    }
+    const { id, action } = body
 
     const claimId = parseInt(id)
     if (isNaN(claimId)) {

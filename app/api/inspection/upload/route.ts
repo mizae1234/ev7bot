@@ -1,10 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3'
-import { saveInspectionPhoto, resolveEv7User } from '@/lib/inspection/inspection-service'
+import { getMSSQLPool, sql } from '@/lib/mssql'
+import { saveInspectionPhoto } from '@/lib/inspection/inspection-service'
 import { saveErrorLog } from '@/lib/logger'
 import { env } from '@/lib/env'
+import { requireApiSession } from '@/lib/auth/server-auth'
+import { validateUploadedFile } from '@/lib/security/file-validator'
 
 export const dynamic = 'force-dynamic'
+
+const MAX_INSPECTION_PHOTOS = 20
 
 const s3Client = new S3Client({
   endpoint: env.SPACES_ENDPOINT,
@@ -15,86 +20,115 @@ const s3Client = new S3Client({
   },
 })
 
-// POST: อัปโหลดรูปภาพ inspection
+function sanitizeSegment(raw: string | null | undefined, fallback = ''): string {
+  if (!raw) return fallback
+  return raw.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || fallback
+}
+
 export async function POST(req: NextRequest) {
   let inspectionIdStr = 'unknown'
   let categoryStr = 'unknown'
   let itemCodeStr: string | null = null
   let photoPositionStr: string | null = null
-  let lineUserIdStr: string | null = null
   let createUserIdNum: number | null = null
 
   try {
-    const formData = await req.formData()
-    const files = formData.getAll('files') as File[]
-    const inspectionId = formData.get('inspectionId') as string
-    const category = formData.get('category') as string
-    const itemCode = (formData.get('itemCode') as string) || null
-    const photoPosition = (formData.get('photoPosition') as string) || (formData.get('position') as string) || null
-    const lineUserId = (formData.get('lineUserId') as string) || null
+    const auth = await requireApiSession(req)
+    if (!auth.ok) return auth.response
 
-    inspectionIdStr = inspectionId || 'unknown'
-    categoryStr = category || 'unknown'
+    createUserIdNum = auth.session.ev7UserId
+
+    const formData = await req.formData()
+    const files = formData.getAll('files').filter((f): f is File => f instanceof File)
+    const inspectionIdRaw = ((formData.get('inspectionId') as string) || '').trim()
+    const category = sanitizeSegment(formData.get('category') as string, 'GENERAL')
+    const itemCode = sanitizeSegment(formData.get('itemCode') as string) || null
+    const photoPosition =
+      sanitizeSegment(
+        (formData.get('photoPosition') as string) || (formData.get('position') as string)
+      ) || null
+
+    inspectionIdStr = inspectionIdRaw || 'unknown'
+    categoryStr = category
     itemCodeStr = itemCode
     photoPositionStr = photoPosition
-    lineUserIdStr = lineUserId
 
-    if (!files || files.length === 0) {
+    if (files.length === 0) {
       return NextResponse.json({ error: 'ไม่พบไฟล์ภาพ' }, { status: 400 })
     }
-    if (!inspectionId) {
-      return NextResponse.json({ error: 'ไม่พบ inspectionId' }, { status: 400 })
+
+    if (files.length > MAX_INSPECTION_PHOTOS) {
+      return NextResponse.json(
+        { error: `อัปโหลดรูปภาพได้ไม่เกินครั้งละ ${MAX_INSPECTION_PHOTOS} ไฟล์` },
+        { status: 400 }
+      )
     }
 
-    let createUserId: number | null = null
-    if (lineUserId) {
-      const user = await resolveEv7User(lineUserId)
-      if (user) {
-        createUserId = user.userId
-        createUserIdNum = user.userId
+    const parsedInspectionId = parseInt(inspectionIdRaw, 10)
+    if (!inspectionIdRaw || isNaN(parsedInspectionId) || parsedInspectionId <= 0) {
+      return NextResponse.json({ error: 'รหัสใบตรวจสภาพ (inspectionId) ไม่ถูกต้อง' }, { status: 400 })
+    }
+
+    // Validate binary magic headers (strictly images only)
+    const validatedFiles = []
+    for (const file of files) {
+      const check = await validateUploadedFile(file, ['image'])
+      if (!check.ok) {
+        return NextResponse.json({ error: check.error }, { status: 400 })
+      }
+      validatedFiles.push(check.data)
+    }
+
+    if (!env.MOCK_MODE) {
+      const pool = await getMSSQLPool()
+      if (pool) {
+        const existsRes = await pool
+          .request()
+          .input('inspId', sql.BigInt, parsedInspectionId)
+          .query(`SELECT TOP 1 InspectionID FROM dbo.EV_Inspection WHERE InspectionID = @inspId`)
+
+        if (existsRes.recordset.length === 0) {
+          return NextResponse.json({ error: 'ไม่พบใบตรวจสภาพที่ระบุในระบบ' }, { status: 404 })
+        }
       }
     }
 
     const yearMonth = new Date().toISOString().slice(0, 7).replace('-', '')
     const uploadedPhotos = []
 
-    for (const file of files) {
-      const arrayBuffer = await file.arrayBuffer()
-      const buffer = Buffer.from(arrayBuffer)
+    for (const vf of validatedFiles) {
+      const key = `Inspection/${yearMonth}/${parsedInspectionId}/${categoryStr}_${itemCodeStr || 'general'}_${photoPositionStr || 'pos'}_${vf.safeGeneratedName}`
 
-      const cleanFileName = file.name.replace(/[^a-zA-Z0-9.-]/g, '_')
-      const key = `Inspection/${yearMonth}/${inspectionId}/${categoryStr}_${itemCodeStr || 'general'}_${photoPositionStr || ''}_${Date.now()}_${cleanFileName}`
-
-      // Upload to DO Spaces
       if (!env.MOCK_MODE) {
-        await s3Client.send(new PutObjectCommand({
-          Bucket: env.SPACES_BUCKET,
-          Key: key,
-          Body: buffer,
-          ContentType: file.type,
-          ACL: 'public-read',
-        }))
+        await s3Client.send(
+          new PutObjectCommand({
+            Bucket: env.SPACES_BUCKET,
+            Key: key,
+            Body: vf.buffer,
+            ContentType: vf.canonicalMimeType,
+            ACL: 'public-read',
+          })
+        )
       }
 
-      // Save record to DB
       const photoId = await saveInspectionPhoto({
-        inspectionId: parseInt(inspectionId),
-        category: categoryStr || 'GENERAL',
+        inspectionId: parsedInspectionId,
+        category: categoryStr,
         itemCode: itemCodeStr,
         photoPosition: photoPositionStr,
         s3Key: key,
-        fileName: cleanFileName,
-        fileSize: file.size,
-        contentType: file.type,
-        createUserId,
+        fileName: vf.safeGeneratedName,
+        fileSize: vf.size,
+        contentType: vf.canonicalMimeType,
+        createUserId: createUserIdNum,
       })
 
       uploadedPhotos.push({
         inspectionPhotoId: photoId,
         s3Key: key,
-        fileName: cleanFileName,
-        fileSize: file.size,
-        contentType: file.type,
+        fileName: vf.safeGeneratedName,
+        fileSize: vf.size,
+        contentType: vf.canonicalMimeType,
         category: categoryStr,
         itemCode: itemCodeStr,
         photoPosition: photoPositionStr,
@@ -103,7 +137,7 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       success: true,
-      message: `อัปโหลดภาพสำเร็จ ${files.length} รายการ`,
+      message: `อัปโหลดภาพสำเร็จ ${uploadedPhotos.length} รายการ`,
       photos: uploadedPhotos,
     })
   } catch (error: unknown) {
@@ -121,11 +155,10 @@ export async function POST(req: NextRequest) {
         category: categoryStr,
         itemCode: itemCodeStr,
         photoPosition: photoPositionStr,
-        lineUserId: lineUserIdStr,
       },
       userId: createUserIdNum,
     })
 
-    return NextResponse.json({ error: message }, { status: 500 })
+    return NextResponse.json({ error: 'เกิดข้อผิดพลาดในการอัปโหลดรูปภาพ' }, { status: 500 })
   }
 }
