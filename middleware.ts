@@ -91,9 +91,10 @@ export async function middleware(req: NextRequest) {
     return NextResponse.next({ request: { headers: sanitizedHeaders } })
   }
 
-  // 4. Scheduled Cron Endpoints (Requires secret query param; verified against CRON_SECRET in handler)
+  // 4. Scheduled Cron Endpoints (Requires secret in Authorization: Bearer / x-cron-secret header; verified against CRON_SECRET in handler)
   if (pathname.startsWith('/api/cron/')) {
-    const secret = req.nextUrl.searchParams.get('secret')
+    const authHeader = req.headers.get('authorization') || ''
+    const secret = /^Bearer\s+\S+/i.test(authHeader) || req.headers.get('x-cron-secret')
     if (req.method !== 'GET' || !secret) {
       return NextResponse.json({ error: 'Unauthorized cron request' }, { status: 401 })
     }

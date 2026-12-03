@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { env } from '@/lib/env'
+import { isValidCronRequest } from '@/lib/security/cron-auth'
 import { prisma } from '@/lib/prisma'
 import { getMSSQLPool, sql } from '@/lib/mssql'
 import * as line from '@line/bot-sdk'
@@ -347,8 +348,7 @@ function buildReturnFlex(item: any): any {
 
 // ─── Main GET handler ──────────────────────────────────────────────
 export async function GET(req: NextRequest) {
-  const secret = req.nextUrl.searchParams.get('secret')
-  if (!env.CRON_SECRET || secret !== env.CRON_SECRET) {
+  if (!isValidCronRequest(req)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   }
 
