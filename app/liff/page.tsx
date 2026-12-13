@@ -25,6 +25,39 @@ function LiffContent() {
 
     const initLiff = async () => {
       try {
+        const hostname = typeof window !== 'undefined' ? window.location.hostname : ''
+        const isStrictLocalhost =
+          process.env.NODE_ENV === 'development' &&
+          (hostname === 'localhost' ||
+            hostname === '127.0.0.1' ||
+            hostname === '[::1]' ||
+            hostname === '::1')
+
+        if (isStrictLocalhost) {
+          const devRes = await fetch('/api/auth/session', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({ devLocalLogin: true }),
+          })
+          if (devRes.ok) {
+            const devData = await devRes.json()
+            localStorage.setItem(
+              'liff_profile',
+              JSON.stringify({
+                userId: devData.user.lineUserId,
+                displayName: devData.user.displayName,
+                pictureUrl: '',
+                ev7UserId: devData.user.ev7UserId,
+                role: devData.user.role,
+              })
+            )
+            const redirectTarget = sanitizeInternalPath(searchParams.get('path'))
+            router.replace(redirectTarget)
+            return
+          }
+        }
+
         const configRes = await fetch('/api/config', { cache: 'no-store' })
         if (!configRes.ok) {
           throw new Error('Failed to fetch LIFF configuration from server')

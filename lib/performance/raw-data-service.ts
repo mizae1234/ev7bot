@@ -2,6 +2,7 @@ import { getMSSQLReadOnlyPool, sql } from '@/lib/mssql'
 import { env } from '@/lib/env'
 import { RAW_DATASET_DEFINITIONS } from './chart-configs'
 import { getBangkokTodayParts, getMondayBucketKey, getMonthBucketKey } from './date-buckets'
+import { getMaintenanceBacklogTrendReport } from './maintenance-backlog-service'
 import { bindInventoryFilters, derivedCompanyExpr } from './performance-service'
 import type {
   CompanyFilter,
@@ -87,6 +88,19 @@ function buildMockRawData(opts: RawQueryOptions): RawDataExportResponse {
         sheetName: def.sheetName,
         title: def.label,
         columns: ['Ticket_ID', 'Report_Date', 'Report_Month', 'Report_Week_Monday', 'Start_Date', 'Finish_Date', 'Finish_Month', 'Repair_Days', 'Register_No', 'VIN', 'Model', 'Project', 'Company', 'Status_Code', 'Status_Name', 'Problem_Type', 'Damage_Case', 'Fault_Party', 'Insurance_Company', 'Service_Location', 'Issue_Title', 'Replacement_RegNo', 'Replacement_Start', 'Replacement_Return'],
+        rows,
+        totalRows: rows.length,
+      }
+    }
+    if (key === 'maintenance_eom_backlog') {
+      const rows = [
+        ['2026-11', 'สิ้นเดือน พฤศจิกายน 2569', '2026-11-30', 11201, 'ทอ-9988', 'LNADHAB38R1E00005', 'AION ES', 'Line Man', 'EV7', 'มีสัญญา (มีรถทดแทน)', 'มีสัญญา', 'CNT-2026-102', 'มีรถทดแทน', 'ทอ-7700', 'ไอแคร์ประกันภัย', 'ประกันภัยชั้น 1', 'ME2600918', 'อุบัติเหตุ', 'เคสซ่อมหนัก', 'Aion ศาลายา', '2026-11-10', 'ยังค้างซ่อม', 20, '15–30 วัน (ภายใน 30 วัน)', 'กันชนหน้าบุบ'],
+      ]
+      return {
+        dataset: key,
+        sheetName: def.sheetName,
+        title: def.label,
+        columns: ['Snapshot_Month', 'Snapshot_Label', 'Cutoff_Date', 'Ticket_ID', 'Register_No', 'VIN', 'Model', 'Project', 'Company', 'Ownership_Segment', 'Has_Contract', 'Contract_No', 'Has_Replacement', 'Replacement_RegNo', 'Insurance_Company', 'Insurance_Tier', 'Claim_Number', 'Problem_Type', 'Damage_Case', 'Garage_Location', 'Entry_Date', 'Actual_Finish_Date', 'Days_Pending_At_EOM', 'Pending_Age_Bucket', 'Issue_Title'],
         rows,
         totalRows: rows.length,
       }
@@ -656,6 +670,79 @@ export async function getRawPerformanceDatasets(
           'Meter_Tax_End',
           'Meter_Tax_Status',
           'Meter_Tax_Days_Left',
+        ],
+        rows,
+        totalRows: rows.length,
+      }
+    }
+
+    if (key === 'maintenance_eom_backlog') {
+      const backlogReport = await getMaintenanceBacklogTrendReport({
+        months: 6,
+        includeCurrentMonth: false,
+        company: opts.company,
+        project: opts.project,
+        model: opts.model,
+      })
+
+      const rows = backlogReport.backlogDetails.map((r) => [
+        r.snapshotMonth,
+        r.snapshotLabel,
+        r.cutoffDate,
+        r.ticketId,
+        r.registerNo,
+        r.vinNo,
+        r.model,
+        r.project,
+        r.company,
+        r.ownershipLabel,
+        r.hasContract ? 'มีสัญญา' : 'ไม่มีสัญญา',
+        r.contractNo,
+        r.hasReplacement ? 'มีรถทดแทน' : 'ไม่มีรถทดแทน',
+        r.replacementRegNo,
+        r.insuranceCompany,
+        r.insuranceTier,
+        r.claimNumber,
+        r.problemType,
+        r.damageCase,
+        r.garageLocation,
+        r.entryDate,
+        r.actualFinishDate,
+        r.daysPendingAtCutoff,
+        r.pendingAgeBucketLabel,
+        r.issueTitle,
+      ])
+
+      return {
+        dataset: key,
+        sheetName: def.sheetName,
+        title: def.label,
+        columns: [
+          'Snapshot_Month',
+          'Snapshot_Label',
+          'Cutoff_Date',
+          'Ticket_ID',
+          'Register_No',
+          'VIN',
+          'Model',
+          'Project',
+          'Company',
+          'Ownership_Segment',
+          'Has_Contract',
+          'Contract_No',
+          'Has_Replacement',
+          'Replacement_RegNo',
+          'Insurance_Company',
+          'Insurance_Tier',
+          'Claim_Number',
+          'Problem_Type',
+          'Damage_Case',
+          'Garage_Location',
+          'Entry_Date',
+          'Actual_Finish_Date',
+          'Days_Pending_At_EOM',
+          'Pending_Age_Bucket',
+          'Issue_Title',
         ],
         rows,
         totalRows: rows.length,

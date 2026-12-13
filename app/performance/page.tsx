@@ -6,6 +6,7 @@ import { AuthGuard } from '@/components/ui/AuthGuard'
 import { LoadingSkeleton } from '@/components/ui/LoadingSkeleton'
 import { ComplianceForecastSection } from '@/components/performance/ComplianceForecastSection'
 import { ExecutiveScorecardGrid } from '@/components/performance/ExecutiveScorecardGrid'
+import { MaintenanceBacklogTrendSection } from '@/components/performance/backlog/MaintenanceBacklogTrendSection'
 import { MultiLineTrendChart } from '@/components/performance/MultiLineTrendChart'
 import { OperationalInsightsGrid } from '@/components/performance/OperationalInsightsGrid'
 import { PeriodComparisonMatrix } from '@/components/performance/PeriodComparisonMatrix'
@@ -81,6 +82,7 @@ function PerformanceAnalyticsContent() {
   }, [activeDomain])
 
   const showComplianceSection = activeDomain === 'all' || activeDomain === 'compliance'
+  const showMaintenanceBacklogSection = activeDomain === 'all' || activeDomain === 'maintenance'
   const showOperationalInsights =
     activeDomain === 'all' || activeDomain === 'maintenance' || activeDomain === 'retention'
 
@@ -197,7 +199,16 @@ function PerformanceAnalyticsContent() {
               </div>
             )}
 
-            {/* 4. Compliance Health & 12-Month Forward Expiry Forecast */}
+            {/* 4. Historical 6-Month EOM Maintenance Backlog, Insurance & SLA 7/14/30 Trend */}
+            {showMaintenanceBacklogSection && (
+              <MaintenanceBacklogTrendSection
+                company={company}
+                project={project}
+                model={model}
+              />
+            )}
+
+            {/* 5. Compliance Health & 12-Month Forward Expiry Forecast */}
             {showComplianceSection && (
               <ComplianceForecastSection
                 pillars={data.compliancePillars}

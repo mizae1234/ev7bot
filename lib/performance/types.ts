@@ -13,6 +13,7 @@ export type RawDatasetKey =
   | 'deliveries'
   | 'returns_repossess'
   | 'maintenance'
+  | 'maintenance_eom_backlog'
   | 'policies_tax'
   | 'delivery_plan'
 

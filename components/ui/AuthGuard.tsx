@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState, useRef } from 'react'
+import { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
 
 interface AuthGuardProps {
@@ -12,12 +12,8 @@ export function AuthGuard({ children }: AuthGuardProps) {
   const [loading, setLoading] = useState(true)
   const [authenticated, setAuthenticated] = useState(false)
   const [authError, setAuthError] = useState<string | null>(null)
-  const isCheckingRef = useRef(false)
 
   useEffect(() => {
-    if (isCheckingRef.current) return
-    isCheckingRef.current = true
-
     let active = true
 
     const checkAuth = async () => {
@@ -67,12 +63,16 @@ export function AuthGuard({ children }: AuthGuardProps) {
         const hostname = window.location.hostname
         const isStrictLocalhost =
           process.env.NODE_ENV === 'development' &&
-          (hostname === 'localhost' || hostname === '127.0.0.1')
+          (hostname === 'localhost' ||
+            hostname === '127.0.0.1' ||
+            hostname === '[::1]' ||
+            hostname === '::1')
 
         if (isStrictLocalhost) {
           const devRes = await fetch('/api/auth/session', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
             body: JSON.stringify({ devLocalLogin: true }),
           })
           if (devRes.ok) {

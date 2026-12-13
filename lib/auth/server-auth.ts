@@ -12,8 +12,11 @@ import {
 export function isStrictLocalDevRequest(req?: NextRequest): boolean {
   if (process.env.NODE_ENV !== 'development') return false
   if (!req) return true
-  const hostHeader = req.headers.get('x-forwarded-host') || req.headers.get('host') || ''
-  const hostname = hostHeader.split(':')[0].trim().toLowerCase()
+  const hostHeader = (req.headers.get('x-forwarded-host') || req.headers.get('host') || '')
+    .trim()
+    .toLowerCase()
+  if (hostHeader.startsWith('[::1]') || hostHeader === '::1') return true
+  const hostname = hostHeader.split(':')[0].trim()
   return hostname === 'localhost' || hostname === '127.0.0.1'
 }
 

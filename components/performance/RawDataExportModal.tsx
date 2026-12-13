@@ -34,6 +34,7 @@ export function RawDataExportModal({
     deliveries: true,
     returns_repossess: true,
     maintenance: true,
+    maintenance_eom_backlog: true,
     policies_tax: true,
     delivery_plan: true,
   })

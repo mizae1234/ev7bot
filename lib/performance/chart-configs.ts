@@ -201,6 +201,14 @@ export const RAW_DATASET_DEFINITIONS: RawDatasetDefinition[] = [
     description: 'ระดับรายใบงานซ่อม: วันแจ้ง/เริ่ม/ซ่อมเสร็จ จำนวนวันซ่อม อู่ อาการ เคสหนัก/เบา ประกัน และรถทดแทน',
   },
   {
+    key: 'maintenance_eom_backlog',
+    label: 'รถค้างซ่อม ณ สิ้นเดือน ย้อนหลัง 6 เดือน (Backlog EOM Raw)',
+    sheetName: 'Raw_Backlog_EOM_6M',
+    icon: '📊',
+    description: 'ระดับรายคัน ณ วันสิ้นเดือน 6 เดือนย้อนหลัง: สถานะสัญญา รถทดแทน บริษัทประกัน ชั้นประกัน อู่ และอายุงานค้าง',
+    isSnapshot: true,
+  },
+  {
     key: 'policies_tax',
     label: 'ฐานข้อมูลกรมธรรม์ พ.ร.บ. & ภาษีทั้งพอร์ต (Policy & Tax Raw)',
     sheetName: 'Raw_Policies_Tax',
