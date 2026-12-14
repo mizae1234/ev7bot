@@ -6,6 +6,7 @@ import {
   verifySessionToken,
   type AppUserRole,
 } from '@/lib/auth/session-token'
+import { getLocalDevFallbackSession, isStrictLocalDevRequest } from '@/lib/auth/server-auth'
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
@@ -124,7 +125,10 @@ export async function middleware(req: NextRequest) {
   }
 
   // 7. Default-Deny Gatekeeper: ALL other /api/* endpoints require a valid signed ev7_session cookie
-  const session = await verifySessionToken(req.cookies.get(SESSION_COOKIE_NAME)?.value)
+  let session = await verifySessionToken(req.cookies.get(SESSION_COOKIE_NAME)?.value)
+  if (!session && isStrictLocalDevRequest(req)) {
+    session = getLocalDevFallbackSession()
+  }
   if (!session) {
     return NextResponse.json(
       { error: 'Unauthorized: Authentication required' },

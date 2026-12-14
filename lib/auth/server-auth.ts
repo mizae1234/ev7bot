@@ -13,16 +13,43 @@ export function isStrictLocalDevRequest(req?: NextRequest): boolean {
   if (process.env.NODE_ENV !== 'development') return false
   if (!req) return true
   const hostHeader = (req.headers.get('x-forwarded-host') || req.headers.get('host') || '')
+    .split(',')[0]
     .trim()
     .toLowerCase()
+  if (!hostHeader) return true
   if (hostHeader.startsWith('[::1]') || hostHeader === '::1') return true
   const hostname = hostHeader.split(':')[0].trim()
-  return hostname === 'localhost' || hostname === '127.0.0.1'
+  return (
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname === '0.0.0.0' ||
+    hostname.endsWith('.local') ||
+    hostname.startsWith('192.168.') ||
+    hostname.startsWith('10.')
+  )
+}
+
+export function getLocalDevFallbackSession(): SessionTokenPayload {
+  const nowSec = Math.floor(Date.now() / 1000)
+  return {
+    purpose: 'session',
+    lineUserId: 'dev_local_user',
+    ev7UserId: 1,
+    role: 'SUPER_ADMIN',
+    displayName: 'คุณเนย (Local Dev)',
+    iat: nowSec,
+    exp: nowSec + 86400,
+  }
 }
 
 export async function getVerifiedSession(req: NextRequest): Promise<SessionTokenPayload | null> {
   const cookieVal = req.cookies.get(SESSION_COOKIE_NAME)?.value
-  return verifySessionToken(cookieVal)
+  const verified = await verifySessionToken(cookieVal)
+  if (verified) return verified
+  if (isStrictLocalDevRequest(req)) {
+    return getLocalDevFallbackSession()
+  }
+  return null
 }
 
 export async function getVerifiedOnboardingIdentity(

@@ -231,7 +231,7 @@ export function BacklogDetailModal({
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {filteredBacklog.slice(0, 300).map((r) => (
-                  <tr key={`${r.snapshotMonth}-${r.vinNo}-${r.ticketId}`} className="hover:bg-slate-50">
+                  <tr key={`${r.snapshotMonth}-${r.vinNo}-${r.ticketId ?? 'noticket'}`} className="hover:bg-slate-50">
                     <td className="px-3 py-2.5 whitespace-nowrap">
                       <Link
                         href={`/vehicle/${encodeURIComponent(r.registerNo !== 'ไม่มีทะเบียน' ? r.registerNo : r.vinNo)}`}
@@ -242,6 +242,9 @@ export function BacklogDetailModal({
                       </Link>
                       <div className="text-[11px] text-slate-500">
                         {r.model} • {r.project}
+                      </div>
+                      <div className="text-[10.5px] text-slate-400">
+                        {r.inventorySubStatus} • {r.ticketStatusLabel}
                       </div>
                     </td>
                     <td className="px-3 py-2.5">

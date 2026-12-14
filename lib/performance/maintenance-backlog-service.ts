@@ -1,7 +1,7 @@
-import { getMSSQLReadOnlyPool, sql } from '@/lib/mssql'
+import { sql } from '@/lib/mssql'
 import { env } from '@/lib/env'
 import { getBangkokTodayParts } from './date-buckets'
-import { bindInventoryFilters, derivedCompanyExpr } from './performance-service'
+import { bindInventoryFilters, derivedCompanyExpr, getPerformanceDbPool } from './performance-service'
 import type {
   BacklogMonthSnapshot,
   BacklogRawVehicleDetailRow,
@@ -26,7 +26,7 @@ const THAI_MONTHS_FULL = [
 
 const TIER_COLOR_PALETTE = [
   '#4f46e5', // Indigo (ชั้น 1)
-  '#0ea5e9', // Sky (ชั้น 2 / 2+)
+  '#0ea5e9', // Sky (ชั้น 2 / ภาคสมัครใจ)
   '#f59e0b', // Amber (ชั้น 3)
   '#8b5cf6', // Violet (2+, 3+)
   '#10b981', // Emerald
@@ -84,11 +84,12 @@ interface EomBucketMeta {
   monthStartDate: string
   cutoffDate: string
   isPartialCurrentMonth: boolean
+  isLiveTodayCutoff: boolean
 }
 
 /**
  * Build trailing N completed End-of-Month buckets (e.g. 6 closed EOMs),
- * optionally appending the current in-progress month (as-of today in Bangkok time).
+ * optionally appending the current live snapshot (as-of today in Bangkok time).
  */
 export function buildTrailingEomBuckets(
   monthCount: number,
@@ -99,8 +100,6 @@ export function buildTrailingEomBuckets(
   const lastDayOfCurrentMonth = new Date(Date.UTC(today.year, today.month, 0)).getUTCDate()
   const isTodayExactEom = today.day === lastDayOfCurrentMonth
 
-  // If today is the exact last day of the month, current month IS a completed EOM.
-  // Otherwise, anchor the N completed EOMs to last month, and optionally append current MTD.
   const baseAnchorOffset = isTodayExactEom ? 0 : -1
   const buckets: EomBucketMeta[] = []
 
@@ -112,14 +111,16 @@ export function buildTrailingEomBuckets(
     const buddhistYear = y + 543
     const buddhistShort = String(buddhistYear).slice(-2)
     const monthKey = `${y}-${pad2(m)}`
+    const cutoffDate = `${monthKey}-${pad2(lastDay)}`
 
     buckets.push({
       monthKey,
       shortLabel: `${THAI_MONTHS_SHORT[m - 1]} ${buddhistShort}`,
       fullLabel: `สิ้นเดือน ${THAI_MONTHS_FULL[m - 1]} ${buddhistYear}`,
       monthStartDate: `${monthKey}-01`,
-      cutoffDate: `${monthKey}-${pad2(lastDay)}`,
+      cutoffDate,
       isPartialCurrentMonth: false,
+      isLiveTodayCutoff: cutoffDate === today.dateStr,
     })
   }
 
@@ -137,21 +138,34 @@ export function buildTrailingEomBuckets(
       monthStartDate: `${monthKey}-01`,
       cutoffDate: today.dateStr,
       isPartialCurrentMonth: true,
+      isLiveTodayCutoff: true,
     })
   }
 
   return buckets
 }
 
-interface RawSqlTicketRow {
-  MaintenanceItemID: number
-  InventoryItemID: number | null
+interface RawSqlVehicleRow {
+  InventoryItemID: number
   RegisterNo: string | null
   VinNo: string | null
   Model: string | null
   Project: string | null
   DerivedCompany: string
-  CurrentVehicleStatus: string | null
+  CurrentStatus: string | null
+  CurrentStatusType: string | null
+  CurrentLocation: string | null
+  VehicleFallbackDateStr: string | null
+  PolicyNo: string | null
+  PolicyInsuranceType: string | null
+  PolicyInsuranceCompany: string | null
+  PolicyStartDateStr: string | null
+  PolicyEndDateStr: string | null
+}
+
+interface RawSqlTicketRow {
+  MaintenanceItemID: number
+  InventoryItemID: number
   IssueTitle: string | null
   CarStatusCode: string | null
   ProblemTypeCode: string | null
@@ -164,12 +178,7 @@ interface RawSqlTicketRow {
   DriverName: string | null
   EntryDateStr: string | null
   FinishDateStr: string | null
-  UpdateDateStr: string | null
-  PolicyNo: string | null
-  PolicyInsuranceType: string | null
-  PolicyInsuranceCompany: string | null
-  PolicyStartDateStr: string | null
-  PolicyEndDateStr: string | null
+  CloseDateStr: string | null
 }
 
 interface RawSqlReplacementRow {
@@ -319,7 +328,7 @@ export async function getMaintenanceBacklogTrendReport(
     return buildMockBacklogReport(filters)
   }
 
-  const pool = await getMSSQLReadOnlyPool()
+  const pool = await getPerformanceDbPool()
   if (!pool) {
     return buildMockBacklogReport(filters)
   }
@@ -328,30 +337,37 @@ export async function getMaintenanceBacklogTrendReport(
   const earliestStartDate = buckets[0]?.monthStartDate || '2026-01-01'
   const latestCutoffDate = buckets[buckets.length - 1]?.cutoffDate || getBangkokTodayParts().dateStr
 
-  // 1. Fetch Master SubStatuses & Insurance Types dynamically (Zero Hardcoding)
+  // 1. Master Lookups
   const masterSubReq = pool.request()
   const masterInsTypeReq = pool.request()
 
-  // 2. Fetch all Maintenance Tickets relevant to the window:
-  //    Either still unclosed OR closed on/after earliestStartDate, created on/before latestCutoffDate
+  // 2. PRIMARY SOURCE OF TRUTH: dbo.EV_InventoryItem
+  //    Fetch all vehicles that EITHER currently have i.Status = 'MAINTENANCE'
+  //    OR had maintenance tickets touching the [earliestStartDate .. latestCutoffDate] window.
+  const vehiclesReq = pool.request()
+  vehiclesReq.input('earliestStart', sql.VarChar(19), `${earliestStartDate} 00:00:00`)
+  const vehicleFilterSql = bindInventoryFilters(vehiclesReq, 'i', filters)
+
+  // 3. Maintenance Tickets for those vehicles
   const ticketsReq = pool.request()
   ticketsReq.input('earliestStart', sql.VarChar(19), `${earliestStartDate} 00:00:00`)
   ticketsReq.input('latestCutoff', sql.VarChar(19), `${latestCutoffDate} 23:59:59`)
-  const invFilterSql = bindInventoryFilters(ticketsReq, 'i', filters)
+  const ticketFilterSql = bindInventoryFilters(ticketsReq, 'i', filters)
 
-  // 3. Fetch all Replacement pairings
+  // 4. Replacement Car Pairings
   const replReq = pool.request()
 
-  // 4. Fetch Rental Contract active intervals for vehicles that have maintenance records
+  // 5. Rental Contracts
   const contractsReq = pool.request()
   const contractInvFilterSql = bindInventoryFilters(contractsReq, 'i', filters)
 
-  // 5. Fetch Historical PolicyLog voluntary insurance entries (graceful fallback if table absent)
+  // 6. Historical PolicyLog entries
   const policyLogReq = pool.request()
 
   const [
     masterSubRes,
     masterInsTypeRes,
+    vehiclesRes,
     ticketsRes,
     replRes,
     contractsRes,
@@ -360,7 +376,15 @@ export async function getMaintenanceBacklogTrendReport(
     masterSubReq.query(`
       SELECT Type, LTRIM(RTRIM(StatusCode)) AS StatusCode, LTRIM(RTRIM(StatusName)) AS StatusName
       FROM dbo.EV_MsSubStatus
-      WHERE Type IN ('INSURANCE', 'MAINTENANCE_PROBLEM_TYPE', 'DAMAGE', 'FAULT_PARTY', 'LOCATION')
+      WHERE Type IN (
+        'INSURANCE',
+        'MAINTENANCE_PROBLEM_TYPE',
+        'DAMAGE',
+        'FAULT_PARTY',
+        'LOCATION',
+        'STATUS_TYPE_MAINTENANCE',
+        'MAINTENANCE_CAR_STATUS'
+      )
         AND IsActive = 1
     `),
     masterInsTypeReq.query(`
@@ -369,16 +393,45 @@ export async function getMaintenanceBacklogTrendReport(
       WHERE Category = 'VOLUNTARY' AND IsActive = 1
       ORDER BY SortOrder ASC
     `).catch(() => ({ recordset: [] })),
+    vehiclesReq.query(`
+      SELECT
+        i.InventoryItemID,
+        NULLIF(LTRIM(RTRIM(i.RegisterNo)), '') AS RegisterNo,
+        NULLIF(LTRIM(RTRIM(i.VinNo)), '') AS VinNo,
+        ISNULL(NULLIF(LTRIM(RTRIM(i.Model)), ''), N'ไม่ระบุ') AS Model,
+        ISNULL(NULLIF(LTRIM(RTRIM(i.ProjectType)), ''), N'ไม่ระบุ') AS Project,
+        ${derivedCompanyExpr('i')} AS DerivedCompany,
+        LTRIM(RTRIM(i.Status)) AS CurrentStatus,
+        LTRIM(RTRIM(i.StatusType)) AS CurrentStatusType,
+        LTRIM(RTRIM(i.CurrentLocation)) AS CurrentLocation,
+        CONVERT(VARCHAR(10), COALESCE(i.UpdateDate, i.CreateDate), 23) AS VehicleFallbackDateStr,
+        LTRIM(RTRIM(p.InsurancePolicyNo)) AS PolicyNo,
+        LTRIM(RTRIM(p.InsuranceType)) AS PolicyInsuranceType,
+        LTRIM(RTRIM(p.InsuranceCompany)) AS PolicyInsuranceCompany,
+        CONVERT(VARCHAR(10), p.InsuranceStartDate, 23) AS PolicyStartDateStr,
+        CONVERT(VARCHAR(10), p.InsuranceEndDate, 23) AS PolicyEndDateStr
+      FROM dbo.EV_InventoryItem i
+      LEFT JOIN dbo.EV_Policy p ON i.VinNo = p.VinNo AND p.IsActive = 1
+      WHERE i.IsActive = 1
+        AND (
+          i.Status = 'MAINTENANCE'
+          OR EXISTS (
+            SELECT 1
+            FROM dbo.EV_MaintenanceItem mx
+            WHERE mx.InventoryItemID = i.InventoryItemID
+              AND mx.IsActive = 1
+              AND (
+                COALESCE(mx.MaintenanceReturnDate, mx.MaintenanceFinishDate, mx.UpdateDate) >= CAST(@earliestStart AS DATETIME)
+                OR mx.CarStatusCode NOT IN ('COMPLETE', 'STILL_WORK')
+              )
+          )
+        )
+        ${vehicleFilterSql}
+    `),
     ticketsReq.query(`
       SELECT
         m.MaintenanceItemID,
         m.InventoryItemID,
-        COALESCE(NULLIF(LTRIM(RTRIM(i.RegisterNo)), ''), NULLIF(LTRIM(RTRIM(m.RegisterNo)), '')) AS RegisterNo,
-        COALESCE(NULLIF(LTRIM(RTRIM(i.VinNo)), ''), NULLIF(LTRIM(RTRIM(m.VinNo)), '')) AS VinNo,
-        ISNULL(NULLIF(LTRIM(RTRIM(i.Model)), ''), N'ไม่ระบุ') AS Model,
-        ISNULL(NULLIF(LTRIM(RTRIM(i.ProjectType)), ''), N'ไม่ระบุ') AS Project,
-        ${derivedCompanyExpr('i')} AS DerivedCompany,
-        LTRIM(RTRIM(i.Status)) AS CurrentVehicleStatus,
         m.IssueTitle,
         LTRIM(RTRIM(m.CarStatusCode)) AS CarStatusCode,
         LTRIM(RTRIM(m.ProblemTypeCode)) AS ProblemTypeCode,
@@ -391,23 +444,19 @@ export async function getMaintenanceBacklogTrendReport(
         LTRIM(RTRIM(m.DriverName)) AS DriverName,
         CONVERT(VARCHAR(10), COALESCE(m.MaintenanceStartDate, m.ReportDate, m.CreateDate), 23) AS EntryDateStr,
         CONVERT(VARCHAR(10), COALESCE(m.MaintenanceFinishDate, m.MaintenanceReturnDate), 23) AS FinishDateStr,
-        CONVERT(VARCHAR(10), COALESCE(m.UpdateDate, m.CreateDate), 23) AS UpdateDateStr,
-        LTRIM(RTRIM(p.InsurancePolicyNo)) AS PolicyNo,
-        LTRIM(RTRIM(p.InsuranceType)) AS PolicyInsuranceType,
-        LTRIM(RTRIM(p.InsuranceCompany)) AS PolicyInsuranceCompany,
-        CONVERT(VARCHAR(10), p.InsuranceStartDate, 23) AS PolicyStartDateStr,
-        CONVERT(VARCHAR(10), p.InsuranceEndDate, 23) AS PolicyEndDateStr
+        CONVERT(VARCHAR(10), COALESCE(m.MaintenanceReturnDate, m.MaintenanceFinishDate, m.UpdateDate, m.CreateDate), 23) AS CloseDateStr
       FROM dbo.EV_MaintenanceItem m
       INNER JOIN dbo.EV_InventoryItem i ON m.InventoryItemID = i.InventoryItemID
-      LEFT JOIN dbo.EV_Policy p ON i.VinNo = p.VinNo AND p.IsActive = 1
       WHERE m.IsActive = 1
         AND i.IsActive = 1
+        AND m.CarStatusCode <> 'STILL_WORK'
         AND COALESCE(m.MaintenanceStartDate, m.ReportDate, m.CreateDate) <= CAST(@latestCutoff AS DATETIME)
         AND (
-          COALESCE(m.MaintenanceFinishDate, m.MaintenanceReturnDate) IS NULL
-          OR COALESCE(m.MaintenanceFinishDate, m.MaintenanceReturnDate) >= CAST(@earliestStart AS DATETIME)
+          i.Status = 'MAINTENANCE'
+          OR m.CarStatusCode <> 'COMPLETE'
+          OR COALESCE(m.MaintenanceReturnDate, m.MaintenanceFinishDate, m.UpdateDate) >= CAST(@earliestStart AS DATETIME)
         )
-        ${invFilterSql}
+        ${ticketFilterSql}
       ORDER BY m.MaintenanceItemID DESC
     `),
     replReq.query(`
@@ -449,10 +498,13 @@ export async function getMaintenanceBacklogTrendReport(
           AND COALESCE(rt.ReturnDate, rt.ReceiveDate) >= v.ReleaseDate
       ) ret
       WHERE v.ReleaseDate IS NOT NULL
-        AND EXISTS (
-          SELECT 1
-          FROM dbo.EV_MaintenanceItem mx
-          WHERE mx.InventoryItemID = i.InventoryItemID AND mx.IsActive = 1
+        AND (
+          i.Status = 'MAINTENANCE'
+          OR EXISTS (
+            SELECT 1
+            FROM dbo.EV_MaintenanceItem mx
+            WHERE mx.InventoryItemID = i.InventoryItemID AND mx.IsActive = 1
+          )
         )
         ${contractInvFilterSql}
     `),
@@ -471,7 +523,7 @@ export async function getMaintenanceBacklogTrendReport(
     `).catch(() => ({ recordset: [] })),
   ])
 
-  // ─── Build Dynamic Master Lookup Dictionaries ───────────────────────────
+  // ─── Dynamic Master Dictionaries ────────────────────────────────────────
   const problemMap = new Map<string, string>()
   const damageMap = new Map<string, string>()
   const faultMap = new Map<string, string>([
@@ -485,6 +537,20 @@ export async function getMaintenanceBacklogTrendReport(
     ['OTHER', 'อื่นๆ'],
   ])
   const locationMap = new Map<string, string>()
+  const invSubStatusMap = new Map<string, string>([
+    ['ON_RENT_MAINTENANCE', 'รถเช่าเข้าซ่อม'],
+    ['NEW_MAINTENANCE', 'รถใหม่เข้าซ่อม'],
+    ['USE_MAINTENANCE', 'รถใช้แล้วเข้าซ่อม'],
+    ['REPLACEMENT_MAINTENANCE', 'รถสำรองเข้าซ่อม'],
+    ['READY_PICKUP_MAINTENANCE', 'รถซ่อมเสร็จ รอลูกค้ามารับ'],
+  ])
+  const ticketStatusMap = new Map<string, string>([
+    ['IN_MAINTENANCE', 'กำลังซ่อม'],
+    ['WAITING_FOR_MAINTENANCE', 'รอเข้าซ่อม'],
+    ['READY_PICKUP_MAINTENANCE', 'ซ่อมเสร็จ รอมารับ'],
+    ['GARAGE_COMPLETE', 'ซ่อมเสร็จ รอมารับ'],
+    ['COMPLETE', 'ปิดเคสแล้ว'],
+  ])
   const masterInsCompanyByCode = new Map<string, string>()
   const masterInsCodeByNormName = new Map<string, { code: string; label: string }>()
 
@@ -502,6 +568,10 @@ export async function getMaintenanceBacklogTrendReport(
       faultMap.set(row.StatusCode, row.StatusName)
     } else if (row.Type === 'LOCATION') {
       locationMap.set(row.StatusCode, row.StatusName)
+    } else if (row.Type === 'STATUS_TYPE_MAINTENANCE') {
+      invSubStatusMap.set(row.StatusCode, row.StatusName)
+    } else if (row.Type === 'MAINTENANCE_CAR_STATUS') {
+      ticketStatusMap.set(row.StatusCode, row.StatusName)
     } else if (row.Type === 'INSURANCE') {
       masterInsCompanyByCode.set(row.StatusCode, row.StatusName)
       const norm = normalizeCompanyMatchKey(row.StatusName)
@@ -522,7 +592,6 @@ export async function getMaintenanceBacklogTrendReport(
     orderedTierCodes.push(row.TypeCode)
   }
   if (tierLabelByCode.size === 0) {
-    // Fallback strictly to standard schema codes if EV_MsInsuranceType is empty
     const defaults: Array<[string, string]> = [
       ['DV1', 'ประกันภัยชั้น 1'],
       ['DV2', 'ประกันภัยชั้น 2'],
@@ -533,6 +602,17 @@ export async function getMaintenanceBacklogTrendReport(
       tierLabelByCode.set(c, l)
       orderedTierCodes.push(c)
     }
+  }
+  // Map single-upload generic voluntary prefix code ('PLMV') to clear Thai label
+  if (!tierLabelByCode.has('PLMV')) {
+    tierLabelByCode.set('PLMV', 'ประกันภาคสมัครใจ (ไม่ระบุชั้น)')
+    orderedTierCodes.push('PLMV')
+  }
+  if (!tierLabelByCode.has('PLMC')) {
+    tierLabelByCode.set('PLMC', 'เฉพาะ พ.ร.บ.')
+  }
+  if (!tierLabelByCode.has('DAC')) {
+    tierLabelByCode.set('DAC', 'เฉพาะ พ.ร.บ.')
   }
 
   const TIER_NO_INSURANCE = 'NO_INSURANCE'
@@ -545,8 +625,8 @@ export async function getMaintenanceBacklogTrendReport(
   dynamicCompanyLabels.set(COMP_NONE, 'ไม่มีประกัน / ไม่ระบุ')
 
   const resolveInsuranceCompany = (
-    ticketInsCode: string | null,
-    policyCompanyText: string | null
+    ticketInsCode: string | null | undefined,
+    policyCompanyText: string | null | undefined
   ): { code: string; label: string; source: string } => {
     const code = (ticketInsCode || '').trim()
     if (code) {
@@ -590,7 +670,20 @@ export async function getMaintenanceBacklogTrendReport(
     return { code: COMP_NONE, label: 'ไม่มีประกัน / ไม่ระบุ', source: 'ไม่มีข้อมูล' }
   }
 
-  // Index Replacements by MaintenanceItemID
+  // Index Vehicles, Tickets, Replacements, Contracts, PolicyLogs
+  const vehicleById = new Map<number, RawSqlVehicleRow>()
+  for (const v of vehiclesRes.recordset as RawSqlVehicleRow[]) {
+    vehicleById.set(v.InventoryItemID, v)
+  }
+
+  const ticketsByVehicle = new Map<number, RawSqlTicketRow[]>()
+  for (const t of ticketsRes.recordset as RawSqlTicketRow[]) {
+    if (!vehicleById.has(t.InventoryItemID)) continue
+    const list = ticketsByVehicle.get(t.InventoryItemID) || []
+    list.push(t)
+    ticketsByVehicle.set(t.InventoryItemID, list)
+  }
+
   const replacementsByTicket = new Map<number, RawSqlReplacementRow[]>()
   for (const r of replRes.recordset as RawSqlReplacementRow[]) {
     const list = replacementsByTicket.get(r.MaintenanceItemID) || []
@@ -598,7 +691,6 @@ export async function getMaintenanceBacklogTrendReport(
     replacementsByTicket.set(r.MaintenanceItemID, list)
   }
 
-  // Index Contracts by VinNo
   const contractsByVin = new Map<string, RawSqlContractIntervalRow[]>()
   for (const c of contractsRes.recordset as RawSqlContractIntervalRow[]) {
     if (!c.VinNo || !c.StartDateStr) continue
@@ -607,7 +699,6 @@ export async function getMaintenanceBacklogTrendReport(
     contractsByVin.set(c.VinNo, list)
   }
 
-  // Index Historical Policy Logs by VinNo
   const policyLogsByVin = new Map<string, RawSqlPolicyLogRow[]>()
   for (const pl of policyLogRes.recordset as RawSqlPolicyLogRow[]) {
     if (!pl.VinNo) continue
@@ -616,11 +707,22 @@ export async function getMaintenanceBacklogTrendReport(
     policyLogsByVin.set(pl.VinNo, list)
   }
 
+  const normalizeKnownTier = (rawCode: string): { code: string; label: string } => {
+    const upper = rawCode.trim().toUpperCase()
+    const label = tierLabelByCode.get(upper) || upper
+    if (!tierLabelByCode.has(upper)) {
+      tierLabelByCode.set(upper, label)
+      orderedTierCodes.push(upper)
+    }
+    return { code: upper, label }
+  }
+
   const resolveInsuranceTierAtDate = (
-    t: RawSqlTicketRow,
+    veh: RawSqlVehicleRow,
+    ticketInsCode: string | null | undefined,
     targetDate: string
   ): { tierCode: string; tierLabel: string; policyNo: string } => {
-    if ((t.InsuranceCode || '').trim() === 'NO_INSURANCE') {
+    if ((ticketInsCode || '').trim() === 'NO_INSURANCE') {
       return {
         tierCode: TIER_NO_INSURANCE,
         tierLabel: tierLabelByCode.get(TIER_NO_INSURANCE)!,
@@ -628,22 +730,16 @@ export async function getMaintenanceBacklogTrendReport(
       }
     }
 
-    // Check historical policy logs covering targetDate first if EV_Policy starts after targetDate
-    const vin = (t.VinNo || '').trim()
+    const vin = (veh.VinNo || '').trim()
     if (
-      t.PolicyInsuranceType &&
-      (!t.PolicyStartDateStr || t.PolicyStartDateStr <= targetDate)
+      veh.PolicyInsuranceType &&
+      (!veh.PolicyStartDateStr || veh.PolicyStartDateStr <= targetDate)
     ) {
-      const code = t.PolicyInsuranceType
-      const label = tierLabelByCode.get(code) || code
-      if (!tierLabelByCode.has(code)) {
-        tierLabelByCode.set(code, label)
-        orderedTierCodes.push(code)
-      }
+      const norm = normalizeKnownTier(veh.PolicyInsuranceType)
       return {
-        tierCode: code,
-        tierLabel: label,
-        policyNo: t.PolicyNo || '-',
+        tierCode: norm.code,
+        tierLabel: norm.label,
+        policyNo: veh.PolicyNo || '-',
       }
     }
 
@@ -656,47 +752,38 @@ export async function getMaintenanceBacklogTrendReport(
           (!l.EndDateStr || l.EndDateStr >= targetDate)
       )
       if (matched && matched.PolicyType) {
-        const code = matched.PolicyType
-        const label = tierLabelByCode.get(code) || code
-        if (!tierLabelByCode.has(code)) {
-          tierLabelByCode.set(code, label)
-          orderedTierCodes.push(code)
-        }
+        const norm = normalizeKnownTier(matched.PolicyType)
         return {
-          tierCode: code,
-          tierLabel: label,
-          policyNo: matched.PolicyNo || t.PolicyNo || '-',
+          tierCode: norm.code,
+          tierLabel: norm.label,
+          policyNo: matched.PolicyNo || veh.PolicyNo || '-',
         }
       }
     }
 
-    // Fallback to vehicle's current EV_Policy tier if present
-    if (t.PolicyInsuranceType) {
-      const code = t.PolicyInsuranceType
-      const label = tierLabelByCode.get(code) || code
-      if (!tierLabelByCode.has(code)) {
-        tierLabelByCode.set(code, label)
-        orderedTierCodes.push(code)
-      }
+    if (veh.PolicyInsuranceType) {
+      const norm = normalizeKnownTier(veh.PolicyInsuranceType)
       return {
-        tierCode: code,
-        tierLabel: label,
-        policyNo: t.PolicyNo || '-',
+        tierCode: norm.code,
+        tierLabel: norm.label,
+        policyNo: veh.PolicyNo || '-',
       }
     }
 
     return {
       tierCode: TIER_UNSPECIFIED,
       tierLabel: tierLabelByCode.get(TIER_UNSPECIFIED)!,
-      policyNo: t.PolicyNo || '-',
+      policyNo: veh.PolicyNo || '-',
     }
   }
 
   const findActiveContractAtDate = (
-    t: RawSqlTicketRow,
+    vinNo: string | null,
+    ticketContractNo: string | null | undefined,
+    driverName: string | null | undefined,
     targetDate: string
   ): string | null => {
-    const vin = (t.VinNo || '').trim()
+    const vin = (vinNo || '').trim()
     if (vin && contractsByVin.has(vin)) {
       const intervals = contractsByVin.get(vin)!
       for (const iv of intervals) {
@@ -706,23 +793,21 @@ export async function getMaintenanceBacklogTrendReport(
       }
     }
 
-    // Fallback: explicit ContractNo stamped on ticket (when driver is not vacant placeholder)
-    const driver = (t.DriverName || '').trim()
+    const driver = (driverName || '').trim()
     if (
-      t.TicketContractNo &&
+      ticketContractNo &&
       driver !== 'รถใหม่ยังไม่มีเจ้าของ' &&
       driver !== 'รถทดแทน'
     ) {
-      // Check if that explicit ContractNo was already cancelled/returned before targetDate
       if (vin && contractsByVin.has(vin)) {
         const matching = contractsByVin
           .get(vin)!
-          .find((c) => c.ContractNo === t.TicketContractNo)
+          .find((c) => c.ContractNo === ticketContractNo)
         if (matching && matching.EndDateStr && matching.EndDateStr <= targetDate) {
           return null
         }
       }
-      return t.TicketContractNo
+      return ticketContractNo
     }
 
     return null
@@ -745,14 +830,7 @@ export async function getMaintenanceBacklogTrendReport(
     return null
   }
 
-  const findAnyReplacementDuringTicket = (
-    ticketId: number
-  ): RawSqlReplacementRow | null => {
-    const repls = replacementsByTicket.get(ticketId)
-    return repls && repls.length > 0 ? repls[0] : null
-  }
-
-  const formatDamageLabel = (code: string | null): string => {
+  const formatDamageLabel = (code: string | null | undefined): string => {
     const c = (code || '').trim()
     if (!c) return 'ไม่ระบุความหนักเบา'
     if (damageMap.has(c)) return damageMap.get(c)!
@@ -762,95 +840,41 @@ export async function getMaintenanceBacklogTrendReport(
     return c
   }
 
-  const formatProblemLabel = (code: string | null): string => {
+  const formatProblemLabel = (code: string | null | undefined): string => {
     const c = (code || '').trim()
     if (!c) return 'ไม่ระบุประเภทปัญหา'
     return problemMap.get(c) || c
   }
 
-  const formatLocationLabel = (code: string | null): string => {
-    const c = (code || '').trim()
+  const formatLocationLabel = (
+    ticketLocCode: string | null | undefined,
+    vehLocCode: string | null | undefined
+  ): string => {
+    const c = (ticketLocCode || vehLocCode || '').trim()
     if (!c) return 'ไม่ระบุอู่/ศูนย์ซ่อม'
     return locationMap.get(c) || c.replace(/_/g, ' ')
   }
 
-  const formatFaultLabel = (code: string | null): string => {
+  const formatFaultLabel = (code: string | null | undefined): string => {
     const c = (code || '').trim()
     if (!c) return '-'
     return faultMap.get(c) || c
   }
 
-  // Pre-process tickets with effective entry & exit dates
-  interface NormalizedTicket {
-    raw: RawSqlTicketRow
-    vehicleKey: string
-    entryDate: string
-    exitDate: string | null // null = genuinely still active in maintenance today
-    isClosed: boolean
-  }
-
-  const normalizedTickets: NormalizedTicket[] = []
-  for (const row of ticketsRes.recordset as RawSqlTicketRow[]) {
-    if (!row.EntryDateStr) continue
-
-    // Exclude STILL_WORK (car not yet in workshop — still driving on the road)
-    if (row.CarStatusCode === 'STILL_WORK') continue
-
-    const isCompletedStatus =
-      row.CarStatusCode === 'COMPLETE' ||
-      row.CarStatusCode === 'READY_PICKUP_MAINTENANCE' ||
-      row.CarStatusCode === 'GARAGE_COMPLETE'
-
-    let exitDate: string | null = row.FinishDateStr
-    if (!exitDate && isCompletedStatus) {
-      exitDate = row.UpdateDateStr || row.EntryDateStr
-    }
-
-    // Guard against stale orphan tickets: if ticket has no FinishDate, is NOT marked COMPLETE,
-    // AND the vehicle today is no longer in MAINTENANCE status, do not treat it as infinitely open.
-    if (!exitDate && !isCompletedStatus && row.CurrentVehicleStatus !== 'MAINTENANCE') {
-      continue
-    }
-
-    const vehicleKey = row.InventoryItemID
-      ? `INV_${row.InventoryItemID}`
-      : `VIN_${row.VinNo || row.MaintenanceItemID}`
-
-    normalizedTickets.push({
-      raw: row,
-      vehicleKey,
-      entryDate: row.EntryDateStr,
-      exitDate,
-      isClosed: isCompletedStatus && exitDate !== null,
-    })
-  }
-
-  // ─── Reconstruct Every End-of-Month Snapshot & Raw Vehicle Details ──────
+  // ─── Reconstruct Snapshots Anchored Primarily on EV_InventoryItem ───────
   const snapshots: BacklogMonthSnapshot[] = []
   const backlogDetails: BacklogRawVehicleDetailRow[] = []
   const completedDetails: CompletedSlaRawDetailRow[] = []
 
   const tierTotals = new Map<string, number>()
   const companyTotals = new Map<string, number>()
+  const allVehicles = Array.from(vehicleById.values())
 
   for (const bucket of buckets) {
     const cutoff = bucket.cutoffDate
 
-    // A) Group active backlog tickets at `cutoff` by vehicle (`นับเป็นคัน`)
-    const openByVehicle = new Map<string, NormalizedTicket[]>()
+    let totalBacklogCars = 0
     let totalBacklogTickets = 0
-
-    for (const nt of normalizedTickets) {
-      const isActiveAtCutoff =
-        nt.entryDate <= cutoff && (nt.exitDate === null || nt.exitDate > cutoff)
-      if (!isActiveAtCutoff) continue
-
-      totalBacklogTickets++
-      const list = openByVehicle.get(nt.vehicleKey) || []
-      list.push(nt)
-      openByVehicle.set(nt.vehicleKey, list)
-    }
-
     let withReplacement = 0
     let contractWithoutReplacement = 0
     let noOwner = 0
@@ -870,39 +894,126 @@ export async function getMaintenanceBacklogTrendReport(
     const insuranceByCompany: Record<string, number> = {}
     const crossTabMap = new Map<string, InsuranceCompanyTierCell>()
 
-    for (const vehicleTickets of Array.from(openByVehicle.values())) {
-      const ticketIds = vehicleTickets.map((vt) => vt.raw.MaintenanceItemID)
-      const activeRepl = findReplacementAtDate(ticketIds, cutoff)
+    // A) Evaluate every vehicle under Inventory-First rules at `cutoff`
+    for (const veh of allVehicles) {
+      const vehTickets = ticketsByVehicle.get(veh.InventoryItemID) || []
+      const isCurrentlyInMaintInventory = veh.CurrentStatus === 'MAINTENANCE'
 
-      // Pick primary representative ticket for this vehicle at cutoff:
-      // Prefer ticket with replacement, then heavy damage / insurance info, then earliest entry
-      const sorted = [...vehicleTickets].sort((a, b) => {
-        const aHasRepl = activeRepl?.MaintenanceItemID === a.raw.MaintenanceItemID ? 1 : 0
-        const bHasRepl = activeRepl?.MaintenanceItemID === b.raw.MaintenanceItemID ? 1 : 0
-        if (aHasRepl !== bHasRepl) return bHasRepl - aHasRepl
+      let activeTicketsAtCutoff: RawSqlTicketRow[] = []
+      let isVehicleInMaintAtCutoff = false
+      let isCurrentLiveCycle = false
 
-        const aHeavy = a.raw.CarCaseCode === 'DAMAGE_HEAVY' ? 1 : 0
-        const bHeavy = b.raw.CarCaseCode === 'DAMAGE_HEAVY' ? 1 : 0
+      if (bucket.isLiveTodayCutoff) {
+        // LIVE TODAY CUTOFF: Strict 1-to-1 anchor to EV_InventoryItem.Status = 'MAINTENANCE'
+        if (!isCurrentlyInMaintInventory) continue
+        isVehicleInMaintAtCutoff = true
+        isCurrentLiveCycle = true
+        activeTicketsAtCutoff = vehTickets.filter((t) => t.CarStatusCode !== 'COMPLETE')
+      } else {
+        // HISTORICAL EOM CUTOFF:
+        // 1) Tickets that entered <= cutoff and had NOT closed case ('COMPLETE') by cutoff
+        //    (Remember: EV_InventoryItem stays Status = 'MAINTENANCE' until case is closed 'COMPLETE'!)
+        const openAtHistoricalEom = vehTickets.filter((t) => {
+          if (!t.EntryDateStr || t.EntryDateStr > cutoff) return false
+          if (t.CarStatusCode === 'COMPLETE') {
+            // Was still in MAINTENANCE at cutoff if closed AFTER cutoff
+            return !!t.CloseDateStr && t.CloseDateStr > cutoff
+          }
+          // Unclosed ticket: genuinely open only if the vehicle is STILL in MAINTENANCE today
+          return isCurrentlyInMaintInventory
+        })
+
+        if (openAtHistoricalEom.length > 0) {
+          isVehicleInMaintAtCutoff = true
+          activeTicketsAtCutoff = openAtHistoricalEom
+          isCurrentLiveCycle =
+            isCurrentlyInMaintInventory &&
+            openAtHistoricalEom.some((t) => t.CarStatusCode !== 'COMPLETE')
+        } else if (isCurrentlyInMaintInventory) {
+          // 2) Vehicle currently in Status = 'MAINTENANCE' with NO open ticket ('NO_TICKET')
+          //    whose Inventory status timestamp started on or before cutoff
+          const hasAnyUnclosedTicket = vehTickets.some((t) => t.CarStatusCode !== 'COMPLETE')
+          if (
+            !hasAnyUnclosedTicket &&
+            veh.VehicleFallbackDateStr &&
+            veh.VehicleFallbackDateStr <= cutoff
+          ) {
+            isVehicleInMaintAtCutoff = true
+            isCurrentLiveCycle = true
+          }
+        }
+      }
+
+      if (!isVehicleInMaintAtCutoff) continue
+
+      totalBacklogCars++
+      totalBacklogTickets += Math.max(activeTicketsAtCutoff.length, 1)
+
+      const allVehTicketIds =
+        activeTicketsAtCutoff.length > 0
+          ? activeTicketsAtCutoff.map((t) => t.MaintenanceItemID)
+          : vehTickets.map((t) => t.MaintenanceItemID)
+      const activeRepl = findReplacementAtDate(allVehTicketIds, cutoff)
+
+      // Pick primary ticket (if any) matching MaintenanceTicketTree priority
+      const sortedTickets = [...activeTicketsAtCutoff].sort((a, b) => {
+        const aRepl = activeRepl?.MaintenanceItemID === a.MaintenanceItemID ? 1 : 0
+        const bRepl = activeRepl?.MaintenanceItemID === b.MaintenanceItemID ? 1 : 0
+        if (aRepl !== bRepl) return bRepl - aRepl
+
+        const statusRank = (code: string | null) => {
+          if (code === 'IN_MAINTENANCE' || code === 'WAITING_FOR_MAINTENANCE') return 1
+          if (code === 'READY_PICKUP_MAINTENANCE' || code === 'GARAGE_COMPLETE') return 2
+          return 3
+        }
+        const srDiff = statusRank(a.CarStatusCode) - statusRank(b.CarStatusCode)
+        if (srDiff !== 0) return srDiff
+
+        const aHeavy = a.CarCaseCode === 'DAMAGE_HEAVY' ? 1 : 0
+        const bHeavy = b.CarCaseCode === 'DAMAGE_HEAVY' ? 1 : 0
         if (aHeavy !== bHeavy) return bHeavy - aHeavy
 
-        const aIns = a.raw.InsuranceCode ? 1 : 0
-        const bIns = b.raw.InsuranceCode ? 1 : 0
-        if (aIns !== bIns) return bIns - aIns
-
-        return a.entryDate.localeCompare(b.entryDate)
+        return (a.EntryDateStr || '').localeCompare(b.EntryDateStr || '')
       })
 
-      const primary = sorted[0]
-      const earliestEntry = vehicleTickets.reduce(
-        (minD, vt) => (vt.entryDate < minD ? vt.entryDate : minD),
-        primary.entryDate
-      )
-      const t = primary.raw
+      const primaryTicket = sortedTickets[0] || null
+      const earliestEntry =
+        activeTicketsAtCutoff.length > 0
+          ? activeTicketsAtCutoff.reduce(
+              (minD, t) => (t.EntryDateStr && t.EntryDateStr < minD ? t.EntryDateStr : minD),
+              primaryTicket?.EntryDateStr || cutoff
+            )
+          : veh.VehicleFallbackDateStr || cutoff
 
-      // Ownership & Replacement classification at cutoff
-      const activeContractNo = findActiveContractAtDate(t, cutoff)
+      // Ownership classification: Inventory StatusType FIRST (when in current live cycle),
+      // paired with Replacement & Contract history
+      const activeContractNo = findActiveContractAtDate(
+        veh.VinNo,
+        primaryTicket?.TicketContractNo,
+        primaryTicket?.DriverName,
+        cutoff
+      )
       const hasRepl = activeRepl !== null
-      const hasContract = activeContractNo !== null || hasRepl
+
+      let hasContract = false
+      if (hasRepl) {
+        hasContract = true
+      } else if (isCurrentLiveCycle && veh.CurrentStatusType) {
+        if (veh.CurrentStatusType === 'ON_RENT_MAINTENANCE') {
+          hasContract = true
+        } else if (
+          veh.CurrentStatusType === 'NEW_MAINTENANCE' ||
+          veh.CurrentStatusType === 'USE_MAINTENANCE' ||
+          veh.CurrentStatusType === 'REPLACEMENT_MAINTENANCE'
+        ) {
+          hasContract = false
+        } else {
+          // e.g. READY_PICKUP_MAINTENANCE -> check contract interval
+          hasContract = activeContractNo !== null
+        }
+      } else {
+        hasContract = activeContractNo !== null
+      }
 
       let ownershipCode: OwnershipSegmentCode = 'NO_OWNER'
       if (hasRepl) {
@@ -926,13 +1037,20 @@ export async function getMaintenanceBacklogTrendReport(
       else backlogAgingOver30++
 
       // Damage Case
-      if (t.CarCaseCode === 'DAMAGE_HEAVY') backlogHeavyCount++
-      else if (t.CarCaseCode === 'DAMAGE_LIGHT') backlogLightCount++
+      if (primaryTicket?.CarCaseCode === 'DAMAGE_HEAVY') backlogHeavyCount++
+      else if (primaryTicket?.CarCaseCode === 'DAMAGE_LIGHT') backlogLightCount++
       else backlogOtherCaseCount++
 
-      // Insurance Company & Tier at cutoff
-      const insComp = resolveInsuranceCompany(t.InsuranceCode, t.PolicyInsuranceCompany)
-      const insTier = resolveInsuranceTierAtDate(t, cutoff)
+      // Insurance Company & Tier
+      const insComp = resolveInsuranceCompany(
+        primaryTicket?.InsuranceCode,
+        veh.PolicyInsuranceCompany
+      )
+      const insTier = resolveInsuranceTierAtDate(
+        veh,
+        primaryTicket?.InsuranceCode,
+        cutoff
+      )
 
       insuranceByCompany[insComp.code] = (insuranceByCompany[insComp.code] || 0) + 1
       insuranceByTier[insTier.tierCode] = (insuranceByTier[insTier.tierCode] || 0) + 1
@@ -954,25 +1072,42 @@ export async function getMaintenanceBacklogTrendReport(
         })
       }
 
-      if (t.ClaimNumber) {
+      if (primaryTicket?.ClaimNumber) {
         hasClaimNumberCount++
       }
+
+      const invSubLabel = isCurrentLiveCycle && veh.CurrentStatusType
+        ? invSubStatusMap.get(veh.CurrentStatusType) || veh.CurrentStatusType
+        : hasContract
+          ? 'รถเช่าเข้าซ่อม (ย้อนหลัง)'
+          : 'รถว่าง/ปรับสภาพเข้าซ่อม (ย้อนหลัง)'
+
+      const tStatusLabel = primaryTicket?.CarStatusCode
+        ? ticketStatusMap.get(primaryTicket.CarStatusCode) || primaryTicket.CarStatusCode
+        : 'รอเปิดใบงานซ่อม (สถานะ Inventory = ซ่อม)'
+
+      const actualCloseStr =
+        primaryTicket?.CarStatusCode === 'COMPLETE' && primaryTicket.CloseDateStr
+          ? primaryTicket.CloseDateStr
+          : 'ยังอยู่ในสถานะซ่อม'
 
       backlogDetails.push({
         snapshotMonth: bucket.monthKey,
         snapshotLabel: bucket.fullLabel,
         cutoffDate: cutoff,
-        ticketId: t.MaintenanceItemID,
-        openTicketsOnCar: vehicleTickets.length,
-        registerNo: t.RegisterNo || 'ไม่มีทะเบียน',
-        vinNo: t.VinNo || '-',
-        model: t.Model || 'ไม่ระบุ',
-        project: t.Project || 'ไม่ระบุ',
-        company: t.DerivedCompany,
+        ticketId: primaryTicket?.MaintenanceItemID ?? null,
+        openTicketsOnCar: activeTicketsAtCutoff.length,
+        registerNo: veh.RegisterNo || 'ไม่มีทะเบียน',
+        vinNo: veh.VinNo || '-',
+        model: veh.Model || 'ไม่ระบุ',
+        project: veh.Project || 'ไม่ระบุ',
+        company: veh.DerivedCompany,
+        inventorySubStatus: invSubLabel,
+        ticketStatusLabel: tStatusLabel,
         ownershipCode,
         ownershipLabel: ownershipLabelOf(ownershipCode),
         hasContract,
-        contractNo: activeContractNo || '-',
+        contractNo: activeContractNo || (hasContract ? 'ตามสถานะรถเช่า' : '-'),
         hasReplacement: hasRepl,
         replacementRegNo: activeRepl?.ReplacementRegNo || activeRepl?.ReplacementVin || '-',
         replacementStartDate: activeRepl?.StartDateStr || '-',
@@ -981,50 +1116,61 @@ export async function getMaintenanceBacklogTrendReport(
         insuranceTierCode: insTier.tierCode,
         insuranceTier: insTier.tierLabel,
         insurancePolicyNo: insTier.policyNo,
-        insuranceEndDate: t.PolicyEndDateStr || '-',
+        insuranceEndDate: veh.PolicyEndDateStr || '-',
         insuranceSource: insComp.source,
-        claimNumber: t.ClaimNumber || '-',
-        problemType: formatProblemLabel(t.ProblemTypeCode),
-        damageCase: formatDamageLabel(t.CarCaseCode),
-        faultParty: formatFaultLabel(t.FaultPartyCode),
-        garageLocation: formatLocationLabel(t.ServiceLocationCode),
+        claimNumber: primaryTicket?.ClaimNumber || '-',
+        problemType: primaryTicket
+          ? formatProblemLabel(primaryTicket.ProblemTypeCode)
+          : 'รอเปิดใบงานซ่อม',
+        damageCase: formatDamageLabel(primaryTicket?.CarCaseCode),
+        faultParty: formatFaultLabel(primaryTicket?.FaultPartyCode),
+        garageLocation: formatLocationLabel(
+          primaryTicket?.ServiceLocationCode,
+          veh.CurrentLocation
+        ),
         entryDate: earliestEntry,
-        actualFinishDate: primary.exitDate || 'ยังค้างซ่อม',
+        actualFinishDate: actualCloseStr,
         daysPendingAtCutoff: daysPending,
         pendingAgeBucketCode: ageBucket.code,
         pendingAgeBucketLabel: ageBucket.label,
-        issueTitle: (t.IssueTitle || '-').slice(0, 220),
+        issueTitle: (primaryTicket?.IssueTitle || 'รอดำเนินการเปิดใบงานซ่อม').slice(0, 220),
       })
     }
 
-    // B) Completed repairs inside [bucket.monthStartDate .. bucket.cutoffDate] (deduplicated per vehicle)
-    const completedByVehicle = new Map<string, NormalizedTicket[]>()
-    for (const nt of normalizedTickets) {
-      if (!nt.isClosed || !nt.exitDate) continue
-      if (nt.exitDate >= bucket.monthStartDate && nt.exitDate <= cutoff) {
-        const list = completedByVehicle.get(nt.vehicleKey) || []
-        list.push(nt)
-        completedByVehicle.set(nt.vehicleKey, list)
-      }
-    }
-
+    // B) Completed repairs inside [bucket.monthStartDate .. cutoff] (deduplicated per vehicle)
+    let completedTotalCars = 0
     let completedWithin7Days = 0
     let completed8To14Days = 0
     let completed15To30Days = 0
     let completedOver30Days = 0
     let sumCompletedDays = 0
 
-    for (const compTickets of Array.from(completedByVehicle.values())) {
-      // Pick ticket with longest turnaround in that month for this vehicle
-      const sortedComp = [...compTickets].sort((a, b) => {
-        const da = daysBetweenIsoDates(a.entryDate, a.exitDate!)
-        const db = daysBetweenIsoDates(b.entryDate, b.exitDate!)
+    for (const veh of allVehicles) {
+      const vehTickets = ticketsByVehicle.get(veh.InventoryItemID) || []
+      const closedInMonth = vehTickets.filter((t) => {
+        const effFinish = t.FinishDateStr || (t.CarStatusCode === 'COMPLETE' ? t.CloseDateStr : null)
+        if (!effFinish || !t.EntryDateStr) return false
+        const isDone =
+          t.CarStatusCode === 'COMPLETE' ||
+          t.CarStatusCode === 'READY_PICKUP_MAINTENANCE' ||
+          t.CarStatusCode === 'GARAGE_COMPLETE'
+        return isDone && effFinish >= bucket.monthStartDate && effFinish <= cutoff
+      })
+
+      if (closedInMonth.length === 0) continue
+
+      completedTotalCars++
+      const sortedComp = [...closedInMonth].sort((a, b) => {
+        const fa = a.FinishDateStr || a.CloseDateStr || cutoff
+        const fb = b.FinishDateStr || b.CloseDateStr || cutoff
+        const da = daysBetweenIsoDates(a.EntryDateStr!, fa)
+        const db = daysBetweenIsoDates(b.EntryDateStr!, fb)
         return db - da
       })
       const primary = sortedComp[0]
-      const t = primary.raw
-      const finishDate = primary.exitDate!
-      const repairDays = daysBetweenIsoDates(primary.entryDate, finishDate)
+      const finishDate = primary.FinishDateStr || primary.CloseDateStr || cutoff
+      const startDate = primary.EntryDateStr || finishDate
+      const repairDays = daysBetweenIsoDates(startDate, finishDate)
       sumCompletedDays += repairDays
 
       const slaBucket = classifyDurationBucket(repairDays)
@@ -1033,8 +1179,11 @@ export async function getMaintenanceBacklogTrendReport(
       else if (slaBucket.code === 'D_15_30') completed15To30Days++
       else completedOver30Days++
 
-      const contractAtFinish = findActiveContractAtDate(t, primary.entryDate) || findActiveContractAtDate(t, finishDate)
-      const replUsed = findAnyReplacementDuringTicket(t.MaintenanceItemID)
+      const contractAtFinish =
+        findActiveContractAtDate(veh.VinNo, primary.TicketContractNo, primary.DriverName, startDate) ||
+        findActiveContractAtDate(veh.VinNo, primary.TicketContractNo, primary.DriverName, finishDate)
+      const repls = replacementsByTicket.get(primary.MaintenanceItemID)
+      const replUsed = repls && repls.length > 0 ? repls[0] : null
       const hasContract = contractAtFinish !== null || replUsed !== null
       const ownershipCode: OwnershipSegmentCode = replUsed
         ? 'CONTRACT_WITH_REPLACEMENT'
@@ -1042,18 +1191,25 @@ export async function getMaintenanceBacklogTrendReport(
           ? 'CONTRACT_NO_REPLACEMENT'
           : 'NO_OWNER'
 
-      const insComp = resolveInsuranceCompany(t.InsuranceCode, t.PolicyInsuranceCompany)
-      const insTier = resolveInsuranceTierAtDate(t, finishDate)
+      const insComp = resolveInsuranceCompany(
+        primary.InsuranceCode,
+        veh.PolicyInsuranceCompany
+      )
+      const insTier = resolveInsuranceTierAtDate(
+        veh,
+        primary.InsuranceCode,
+        finishDate
+      )
 
       completedDetails.push({
         completedMonth: bucket.monthKey,
         completedMonthLabel: bucket.shortLabel,
-        ticketId: t.MaintenanceItemID,
-        registerNo: t.RegisterNo || 'ไม่มีทะเบียน',
-        vinNo: t.VinNo || '-',
-        model: t.Model || 'ไม่ระบุ',
-        project: t.Project || 'ไม่ระบุ',
-        company: t.DerivedCompany,
+        ticketId: primary.MaintenanceItemID,
+        registerNo: veh.RegisterNo || 'ไม่มีทะเบียน',
+        vinNo: veh.VinNo || '-',
+        model: veh.Model || 'ไม่ระบุ',
+        project: veh.Project || 'ไม่ระบุ',
+        company: veh.DerivedCompany,
         ownershipLabel: ownershipLabelOf(ownershipCode),
         hasContract,
         contractNo: contractAtFinish || '-',
@@ -1061,21 +1217,21 @@ export async function getMaintenanceBacklogTrendReport(
         replacementRegNo: replUsed?.ReplacementRegNo || replUsed?.ReplacementVin || '-',
         insuranceCompany: insComp.label,
         insuranceTier: insTier.tierLabel,
-        claimNumber: t.ClaimNumber || '-',
-        problemType: formatProblemLabel(t.ProblemTypeCode),
-        damageCase: formatDamageLabel(t.CarCaseCode),
-        garageLocation: formatLocationLabel(t.ServiceLocationCode),
-        startDate: primary.entryDate,
+        claimNumber: primary.ClaimNumber || '-',
+        problemType: formatProblemLabel(primary.ProblemTypeCode),
+        damageCase: formatDamageLabel(primary.CarCaseCode),
+        garageLocation: formatLocationLabel(
+          primary.ServiceLocationCode,
+          veh.CurrentLocation
+        ),
+        startDate,
         finishDate,
         repairDays,
         slaBucketCode: slaBucket.code,
         slaBucketLabel: slaBucket.label,
-        issueTitle: (t.IssueTitle || '-').slice(0, 220),
+        issueTitle: (primary.IssueTitle || '-').slice(0, 220),
       })
     }
-
-    const totalBacklogCars = openByVehicle.size
-    const completedTotalCars = completedByVehicle.size
 
     const sortedCrossTab = Array.from(crossTabMap.values()).sort(
       (a, b) => b.count - a.count
@@ -1121,7 +1277,6 @@ export async function getMaintenanceBacklogTrendReport(
     })
   }
 
-  // Build ordered dynamic legend options (only include codes with >0 across period, or top masters)
   const allSeenTierCodes = [
     ...orderedTierCodes.filter((c) => (tierTotals.get(c) || 0) > 0),
     ...[TIER_NO_INSURANCE, TIER_UNSPECIFIED].filter((c) => (tierTotals.get(c) || 0) > 0),

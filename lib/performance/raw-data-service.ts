@@ -1,9 +1,9 @@
-import { getMSSQLReadOnlyPool, sql } from '@/lib/mssql'
+import { sql } from '@/lib/mssql'
 import { env } from '@/lib/env'
 import { RAW_DATASET_DEFINITIONS } from './chart-configs'
 import { getBangkokTodayParts, getMondayBucketKey, getMonthBucketKey } from './date-buckets'
 import { getMaintenanceBacklogTrendReport } from './maintenance-backlog-service'
-import { bindInventoryFilters, derivedCompanyExpr } from './performance-service'
+import { bindInventoryFilters, derivedCompanyExpr, getPerformanceDbPool } from './performance-service'
 import type {
   CompanyFilter,
   RawDataExportResponse,
@@ -163,7 +163,7 @@ export async function getRawPerformanceDatasets(
     return buildMockRawData(opts)
   }
 
-  const pool = await getMSSQLReadOnlyPool()
+  const pool = await getPerformanceDbPool()
   if (!pool) {
     return buildMockRawData(opts)
   }
@@ -689,7 +689,7 @@ export async function getRawPerformanceDatasets(
         r.snapshotMonth,
         r.snapshotLabel,
         r.cutoffDate,
-        r.ticketId,
+        r.ticketId ?? '-',
         r.registerNo,
         r.vinNo,
         r.model,

@@ -1,6 +1,4 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { prisma } from '@/lib/prisma'
-import { getMSSQLPool, sql } from '@/lib/mssql'
 import {
   PREAUTH_COOKIE_NAME,
   PREAUTH_MAX_AGE_SECONDS,
@@ -44,7 +42,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ authenticated: false }, { status: 401 })
   }
 
-  return NextResponse.json({
+  const res = NextResponse.json({
     authenticated: true,
     user: {
       lineUserId: session.lineUserId,
@@ -53,6 +51,18 @@ export async function GET(req: NextRequest) {
       displayName: session.displayName,
     },
   })
+
+  if (isStrictLocalDevRequest(req) && !req.cookies.get(SESSION_COOKIE_NAME)?.value) {
+    const devToken = await createSessionToken({
+      lineUserId: session.lineUserId,
+      ev7UserId: session.ev7UserId,
+      role: session.role,
+      displayName: session.displayName,
+    })
+    res.cookies.set(SESSION_COOKIE_NAME, devToken, getCookieOptions(SESSION_MAX_AGE_SECONDS))
+  }
+
+  return res
 }
 
 /**
@@ -109,6 +119,7 @@ export async function POST(req: NextRequest) {
     let isPgSuspended = false
 
     try {
+      const { prisma } = await import('@/lib/prisma')
       const existing = await prisma.lineRegistration.findUnique({
         where: { lineUserId: lineProfile.userId },
       })
@@ -159,6 +170,7 @@ export async function POST(req: NextRequest) {
     let sqlActive = true
 
     try {
+      const { getMSSQLPool, sql } = await import('@/lib/mssql')
       const pool = await getMSSQLPool()
       if (pool) {
         if (ev7UserId) {

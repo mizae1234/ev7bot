@@ -90,13 +90,15 @@ export interface BacklogRawVehicleDetailRow {
   snapshotMonth: string           // 'YYYY-MM'
   snapshotLabel: string           // 'สิ้นเดือน พ.ย. 2569'
   cutoffDate: string              // 'YYYY-MM-DD'
-  ticketId: number
+  ticketId: number | null
   openTicketsOnCar: number
   registerNo: string
   vinNo: string
   model: string
   project: string
   company: string
+  inventorySubStatus: string      // e.g. 'รถเช่าเข้าซ่อม', 'รถใช้แล้วเข้าซ่อม', 'รถซ่อมเสร็จ รอลูกค้ามารับ'
+  ticketStatusLabel: string       // e.g. 'กำลังซ่อม', 'รอเข้าซ่อม', 'ซ่อมเสร็จ รอมารับ', 'รอเปิดใบงานซ่อม'
   ownershipCode: OwnershipSegmentCode
   ownershipLabel: string
   hasContract: boolean
