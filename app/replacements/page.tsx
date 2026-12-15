@@ -10,6 +10,8 @@ import {
   ReplacementHistoryItem,
   ReplacementStatsSummary
 } from '@/lib/replacement/replacement-types'
+import { exportRawFlatWorkbook } from '@/lib/performance/export-performance'
+import type { RawDataExportResponse } from '@/lib/performance/types'
 import { formatThaiDate } from '@/lib/replacement/replacement-constants'
 import { ReplacementStatsCards } from '@/components/replacement/ReplacementStatsCards'
 import { ReplacementFilters } from '@/components/replacement/ReplacementFilters'
@@ -43,6 +45,7 @@ function ReplacementPageContent() {
 
   const [loading, setLoading] = useState(true)
   const [exportLoading, setExportLoading] = useState(false)
+  const [rawAllLoading, setRawAllLoading] = useState(false)
   const [page, setPage] = useState(1)
   const [totalPages, setTotalPages] = useState(1)
   const [total, setTotal] = useState(0)
@@ -283,6 +286,24 @@ function ReplacementPageContent() {
     }
   }
 
+  const handleExportAllReplacementRaw = async () => {
+    setRawAllLoading(true)
+    try {
+      const res = await fetch('/api/performance/raw?datasets=replacements_all')
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}))
+        throw new Error(errBody.error || `HTTP ${res.status}`)
+      }
+      const payload = (await res.json()) as RawDataExportResponse
+      exportRawFlatWorkbook(payload)
+    } catch (err) {
+      console.error('Export Raw Replacement Fleet failed:', err)
+      alert('เกิดข้อผิดพลาดในการดึง Raw Data กองรถทดแทนทั้งหมด')
+    } finally {
+      setRawAllLoading(false)
+    }
+  }
+
   const poolCarsCount = stats.readyToPick + (stats.availableUseStandby || 0) + stats.reservedLineman + stats.reservedOthers + stats.inMaintenance
 
   return (
@@ -308,8 +329,21 @@ function ReplacementPageContent() {
           </p>
         </div>
 
-        {/* Tab Switcher */}
-        <div className="flex items-center p-1 bg-zinc-200/60 dark:bg-zinc-800/80 rounded-2xl border border-zinc-200 dark:border-zinc-700/60 shadow-sm w-full sm:w-auto">
+        {/* Right Controls: Full Raw Data Export + Tab Switcher */}
+        <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
+          <button
+            type="button"
+            onClick={handleExportAllReplacementRaw}
+            disabled={rawAllLoading}
+            className="px-3.5 py-2 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition shadow-sm cursor-pointer disabled:opacity-50"
+          >
+            {rawAllLoading
+              ? '⏳ กำลังเตรียม Raw Data...'
+              : '📥 Raw Data รถทดแทนทั้งหมด (ว่าง/ไม่ว่าง/จอง + Project)'}
+          </button>
+
+          {/* Tab Switcher */}
+          <div className="flex items-center p-1 bg-zinc-200/60 dark:bg-zinc-800/80 rounded-2xl border border-zinc-200 dark:border-zinc-700/60 shadow-sm w-full sm:w-auto">
           <button
             type="button"
             onClick={() => {
@@ -352,6 +386,7 @@ function ReplacementPageContent() {
           >
             📜 ประวัติย้อนหลัง
           </button>
+          </div>
         </div>
       </div>
 

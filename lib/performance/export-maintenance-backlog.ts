@@ -133,6 +133,7 @@ export function exportMaintenanceBacklogAiWorkbook(
     'VIN',
     'Model',
     'Project',
+    'Project_Type',
     'Company',
     'Inventory_SubStatus',
     'Ticket_Status',
@@ -168,6 +169,7 @@ export function exportMaintenanceBacklogAiWorkbook(
     r.registerNo,
     r.vinNo,
     r.model,
+    r.inventoryProject,
     r.project,
     r.company,
     r.inventorySubStatus,
@@ -208,6 +210,7 @@ export function exportMaintenanceBacklogAiWorkbook(
     'VIN',
     'Model',
     'Project',
+    'Project_Type',
     'Company',
     'Ownership_Segment',
     'Has_Contract',
@@ -234,6 +237,7 @@ export function exportMaintenanceBacklogAiWorkbook(
     c.registerNo,
     c.vinNo,
     c.model,
+    c.inventoryProject,
     c.project,
     c.company,
     c.ownershipLabel,
@@ -257,6 +261,15 @@ export function exportMaintenanceBacklogAiWorkbook(
   const wsCompleted = XLSX.utils.aoa_to_sheet([completedHeaders, ...completedRows])
   autoSizeWorksheetColumns(wsCompleted, completedHeaders, completedRows)
   XLSX.utils.book_append_sheet(wb, wsCompleted, 'Raw_Completed_SLA_Detail')
+
+  // ─── Sheet 5: Complete Replacement Fleet Raw Data (ว่าง / ไม่ว่าง / ติดจอง + Project) ───
+  if (report.replacementFleetRaw && report.replacementFleetRaw.rows.length > 0) {
+    const replHeaders = report.replacementFleetRaw.columns
+    const replRows = report.replacementFleetRaw.rows
+    const wsRepl = XLSX.utils.aoa_to_sheet([replHeaders, ...replRows])
+    autoSizeWorksheetColumns(wsRepl, replHeaders, replRows)
+    XLSX.utils.book_append_sheet(wb, wsRepl, 'Raw_Replacement_Fleet')
+  }
 
   const firstKey = report.snapshots[0]?.monthKey || 'Start'
   const lastKey = report.snapshots[report.snapshots.length - 1]?.monthKey || 'End'

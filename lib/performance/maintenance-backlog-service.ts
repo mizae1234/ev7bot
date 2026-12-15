@@ -2,6 +2,7 @@ import { sql } from '@/lib/mssql'
 import { env } from '@/lib/env'
 import { getBangkokTodayParts } from './date-buckets'
 import { bindInventoryFilters, derivedCompanyExpr, getPerformanceDbPool } from './performance-service'
+import { buildMockReplacementRawTable, fetchReplacementFleetRawTable } from './replacement-raw-service'
 import type {
   BacklogMonthSnapshot,
   BacklogRawVehicleDetailRow,
@@ -150,6 +151,7 @@ interface RawSqlVehicleRow {
   RegisterNo: string | null
   VinNo: string | null
   Model: string | null
+  InventoryProject: string | null
   Project: string | null
   DerivedCompany: string
   CurrentStatus: string | null
@@ -316,6 +318,7 @@ function buildMockBacklogReport(
     latestCrossTab: snapshots[snapshots.length - 1]?.insuranceCrossTab ?? [],
     backlogDetails: [],
     completedDetails: [],
+    replacementFleetRaw: filters.includeDetails ? buildMockReplacementRawTable() : undefined,
     fetchedAt: new Date().toISOString(),
     mockMode: true,
   }
@@ -372,6 +375,7 @@ export async function getMaintenanceBacklogTrendReport(
     replRes,
     contractsRes,
     policyLogRes,
+    replacementFleetRaw,
   ] = await Promise.all([
     masterSubReq.query(`
       SELECT Type, LTRIM(RTRIM(StatusCode)) AS StatusCode, LTRIM(RTRIM(StatusName)) AS StatusName
@@ -399,6 +403,7 @@ export async function getMaintenanceBacklogTrendReport(
         NULLIF(LTRIM(RTRIM(i.RegisterNo)), '') AS RegisterNo,
         NULLIF(LTRIM(RTRIM(i.VinNo)), '') AS VinNo,
         ISNULL(NULLIF(LTRIM(RTRIM(i.Model)), ''), N'ไม่ระบุ') AS Model,
+        ISNULL(NULLIF(LTRIM(RTRIM(i.Project)), ''), N'ไม่ระบุ') AS InventoryProject,
         ISNULL(NULLIF(LTRIM(RTRIM(i.ProjectType)), ''), N'ไม่ระบุ') AS Project,
         ${derivedCompanyExpr('i')} AS DerivedCompany,
         LTRIM(RTRIM(i.Status)) AS CurrentStatus,
@@ -521,6 +526,13 @@ export async function getMaintenanceBacklogTrendReport(
         AND pl.PolicyType IS NOT NULL
       ORDER BY pl.LogID DESC
     `).catch(() => ({ recordset: [] })),
+    filters.includeDetails
+      ? fetchReplacementFleetRawTable({
+          company: filters.company,
+          project: filters.project,
+          model: filters.model,
+        })
+      : Promise.resolve(undefined),
   ])
 
   // ─── Dynamic Master Dictionaries ────────────────────────────────────────
@@ -1100,6 +1112,7 @@ export async function getMaintenanceBacklogTrendReport(
         registerNo: veh.RegisterNo || 'ไม่มีทะเบียน',
         vinNo: veh.VinNo || '-',
         model: veh.Model || 'ไม่ระบุ',
+        inventoryProject: veh.InventoryProject || 'ไม่ระบุ',
         project: veh.Project || 'ไม่ระบุ',
         company: veh.DerivedCompany,
         inventorySubStatus: invSubLabel,
@@ -1208,6 +1221,7 @@ export async function getMaintenanceBacklogTrendReport(
         registerNo: veh.RegisterNo || 'ไม่มีทะเบียน',
         vinNo: veh.VinNo || '-',
         model: veh.Model || 'ไม่ระบุ',
+        inventoryProject: veh.InventoryProject || 'ไม่ระบุ',
         project: veh.Project || 'ไม่ระบุ',
         company: veh.DerivedCompany,
         ownershipLabel: ownershipLabelOf(ownershipCode),
@@ -1326,6 +1340,7 @@ export async function getMaintenanceBacklogTrendReport(
     latestCrossTab: latestSnapshot?.insuranceCrossTab ?? [],
     backlogDetails,
     completedDetails,
+    replacementFleetRaw,
     fetchedAt: new Date().toISOString(),
     mockMode: false,
   }

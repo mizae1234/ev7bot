@@ -1,4 +1,4 @@
-import type { CompanyFilter } from './types'
+import type { CompanyFilter, RawTablePayload } from './types'
 
 export type OwnershipSegmentCode =
   | 'CONTRACT_WITH_REPLACEMENT'
@@ -14,6 +14,7 @@ export type RepairDurationBucketCode =
 export interface MaintenanceBacklogQueryFilters {
   months: number // e.g. 6 or 12
   includeCurrentMonth: boolean
+  includeDetails?: boolean
   company: CompanyFilter
   project: string
   model: string
@@ -95,6 +96,7 @@ export interface BacklogRawVehicleDetailRow {
   registerNo: string
   vinNo: string
   model: string
+  inventoryProject: string
   project: string
   company: string
   inventorySubStatus: string      // e.g. 'รถเช่าเข้าซ่อม', 'รถใช้แล้วเข้าซ่อม', 'รถซ่อมเสร็จ รอลูกค้ามารับ'
@@ -133,6 +135,7 @@ export interface CompletedSlaRawDetailRow {
   registerNo: string
   vinNo: string
   model: string
+  inventoryProject: string
   project: string
   company: string
   ownershipLabel: string
@@ -163,6 +166,7 @@ export interface MaintenanceBacklogReportResponse {
   latestCrossTab: InsuranceCompanyTierCell[]
   backlogDetails: BacklogRawVehicleDetailRow[]
   completedDetails: CompletedSlaRawDetailRow[]
+  replacementFleetRaw?: RawTablePayload
   fetchedAt: string
   mockMode: boolean
 }

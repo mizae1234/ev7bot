@@ -29,6 +29,7 @@ export async function GET(req: NextRequest) {
     const report = await getMaintenanceBacklogTrendReport({
       months,
       includeCurrentMonth,
+      includeDetails,
       company,
       project,
       model,

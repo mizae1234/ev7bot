@@ -4,6 +4,7 @@ import { RAW_DATASET_DEFINITIONS } from './chart-configs'
 import { getBangkokTodayParts, getMondayBucketKey, getMonthBucketKey } from './date-buckets'
 import { getMaintenanceBacklogTrendReport } from './maintenance-backlog-service'
 import { bindInventoryFilters, derivedCompanyExpr, getPerformanceDbPool } from './performance-service'
+import { buildMockReplacementRawTable, fetchReplacementFleetRawTable } from './replacement-raw-service'
 import type {
   CompanyFilter,
   RawDataExportResponse,
@@ -105,6 +106,9 @@ function buildMockRawData(opts: RawQueryOptions): RawDataExportResponse {
         totalRows: rows.length,
       }
     }
+    if (key === 'replacements_all') {
+      return buildMockReplacementRawTable()
+    }
     if (key === 'policies_tax') {
       const rows = [
         ['ทอ-1234', 'LNADHAB38R1E00001', 'Y Plus 490 Premium', 'EV7', 'EV7', 'ON_RENT', 'ON_RENT', 'PLMV-88991', 'ชั้น 1', 'ไอแคร์ประกันภัย', '2026-01-15', '2027-01-15', 'ACTIVE', 46, 'PLMC-88991', 'ไอแคร์ประกันภัย', '2027-01-15', 'ACTIVE', 46, '2027-02-20', 'ACTIVE', 82, '2027-03-10', 'ACTIVE', 100],
@@ -192,7 +196,8 @@ export async function getRawPerformanceDatasets(
           COALESCE(NULLIF(LTRIM(RTRIM(r.RegisterNo)), ''), NULLIF(LTRIM(RTRIM(i.RegisterNo)), ''), N'รถใหม่') AS registerNo,
           ISNULL(r.VinNo, ISNULL(i.VinNo, '')) AS vinNo,
           ISNULL(LTRIM(RTRIM(i.Model)), N'ไม่ระบุ') AS model,
-          ISNULL(LTRIM(RTRIM(i.ProjectType)), N'ไม่ระบุ') AS project,
+          ISNULL(NULLIF(LTRIM(RTRIM(i.Project)), ''), N'ไม่ระบุ') AS inventoryProject,
+          ISNULL(NULLIF(LTRIM(RTRIM(i.ProjectType)), ''), N'ไม่ระบุ') AS project,
           ${derivedCompanyExpr('i')} AS company,
           r.FirstName AS customerFirstName
         FROM dbo.View_AccumarateReleaseCar r
@@ -212,6 +217,7 @@ export async function getRawPerformanceDatasets(
         registerNo: string
         vinNo: string
         model: string
+        inventoryProject: string
         project: string
         company: string
         customerFirstName: string | null
@@ -233,6 +239,7 @@ export async function getRawPerformanceDatasets(
           r.registerNo,
           r.vinNo,
           r.model,
+          r.inventoryProject,
           r.project,
           r.company,
           punctuality,
@@ -255,6 +262,7 @@ export async function getRawPerformanceDatasets(
           'VIN',
           'Model',
           'Project',
+          'Project_Type',
           'Company',
           'Punctuality',
           'Customer_First_Name',
@@ -288,7 +296,8 @@ export async function getRawPerformanceDatasets(
             COALESCE(NULLIF(LTRIM(RTRIM(i.RegisterNo)), ''), N'ไม่ระบุ') AS registerNo,
             ISNULL(v.VinNo, '') AS vinNo,
             ISNULL(LTRIM(RTRIM(i.Model)), N'ไม่ระบุ') AS model,
-            ISNULL(LTRIM(RTRIM(i.ProjectType)), N'ไม่ระบุ') AS project,
+            ISNULL(NULLIF(LTRIM(RTRIM(i.Project)), ''), N'ไม่ระบุ') AS inventoryProject,
+            ISNULL(NULLIF(LTRIM(RTRIM(i.ProjectType)), ''), N'ไม่ระบุ') AS project,
             ${derivedCompanyExpr('i')} AS company,
             COALESCE(
               NULLIF(LTRIM(RTRIM(v.ReturnReasonName)), ''),
@@ -306,7 +315,7 @@ export async function getRawPerformanceDatasets(
             AND insp.rn = 1
           LEFT JOIN dbo.EV_MsSubStatus rs ON insp.ReturnReason = rs.StatusCode
           OUTER APPLY (
-            SELECT TOP 1 RegisterNo, Status, StatusType, ProjectType, Model, Company
+            SELECT TOP 1 RegisterNo, Status, StatusType, Project, ProjectType, Model, Company
             FROM dbo.EV_InventoryItem inv
             WHERE inv.VinNo = v.VinNo AND inv.IsActive = 1
           ) i
@@ -323,7 +332,8 @@ export async function getRawPerformanceDatasets(
             COALESCE(NULLIF(LTRIM(RTRIM(i.RegisterNo)), ''), N'ไม่ระบุ') AS registerNo,
             ISNULL(rp.VinNo, '') AS vinNo,
             ISNULL(LTRIM(RTRIM(i.Model)), N'ไม่ระบุ') AS model,
-            ISNULL(LTRIM(RTRIM(i.ProjectType)), N'ไม่ระบุ') AS project,
+            ISNULL(NULLIF(LTRIM(RTRIM(i.Project)), ''), N'ไม่ระบุ') AS inventoryProject,
+            ISNULL(NULLIF(LTRIM(RTRIM(i.ProjectType)), ''), N'ไม่ระบุ') AS project,
             ${derivedCompanyExpr('i')} AS company,
             ISNULL(NULLIF(LTRIM(RTRIM(rp.Remark)), ''), N'ยึดรถคืนตามสัญญา') AS reasonDetail,
             CAST(NULL AS INT) AS mileageKm,
@@ -344,6 +354,7 @@ export async function getRawPerformanceDatasets(
         registerNo: string
         vinNo: string
         model: string
+        inventoryProject: string
         project: string
         company: string
         reasonDetail: string
@@ -359,6 +370,7 @@ export async function getRawPerformanceDatasets(
           r.registerNo,
           r.vinNo,
           r.model,
+          r.inventoryProject,
           r.project,
           r.company,
           r.reasonDetail,
@@ -380,6 +392,7 @@ export async function getRawPerformanceDatasets(
           'VIN',
           'Model',
           'Project',
+          'Project_Type',
           'Company',
           'Reason_Detail',
           'Mileage_KM',
@@ -414,7 +427,8 @@ export async function getRawPerformanceDatasets(
           COALESCE(NULLIF(LTRIM(RTRIM(i.RegisterNo)), ''), NULLIF(LTRIM(RTRIM(m.RegisterNo)), ''), N'รถใหม่') AS registerNo,
           COALESCE(m.VinNo, i.VinNo, '') AS vinNo,
           ISNULL(LTRIM(RTRIM(i.Model)), N'ไม่ระบุ') AS model,
-          ISNULL(LTRIM(RTRIM(i.ProjectType)), N'ไม่ระบุ') AS project,
+          ISNULL(NULLIF(LTRIM(RTRIM(i.Project)), ''), N'ไม่ระบุ') AS inventoryProject,
+          ISNULL(NULLIF(LTRIM(RTRIM(i.ProjectType)), ''), N'ไม่ระบุ') AS project,
           ${derivedCompanyExpr('i')} AS company,
           ISNULL(m.CarStatusCode, '') AS statusCode,
           COALESCE(statSub.StatusName, m.CarStatusCode, '-') AS statusName,
@@ -425,6 +439,7 @@ export async function getRawPerformanceDatasets(
           COALESCE(locSub.StatusName, NULLIF(LTRIM(RTRIM(m.ServiceLocationCode)), ''), N'ไม่ระบุอู่') AS locationName,
           ISNULL(m.IssueTitle, '-') AS issueTitle,
           repInfo.replRegNo,
+          repInfo.replProject,
           repInfo.replStartDate,
           repInfo.replReturnDate
         FROM dbo.EV_MaintenanceItem m
@@ -456,6 +471,7 @@ export async function getRawPerformanceDatasets(
         OUTER APPLY (
           SELECT TOP 1
             COALESCE(ri.RegisterNo, rp.VinNo) AS replRegNo,
+            NULLIF(LTRIM(RTRIM(ri.Project)), '') AS replProject,
             CONVERT(VARCHAR(10), rp.ReplacementStartDate, 23) AS replStartDate,
             CONVERT(VARCHAR(10), rp.ReplacementReturnDate, 23) AS replReturnDate
           FROM dbo.EV_ReplacementItem rp
@@ -481,6 +497,7 @@ export async function getRawPerformanceDatasets(
         registerNo: string
         vinNo: string
         model: string
+        inventoryProject: string
         project: string
         company: string
         statusCode: string
@@ -492,6 +509,7 @@ export async function getRawPerformanceDatasets(
         locationName: string
         issueTitle: string
         replRegNo: string | null
+        replProject: string | null
         replStartDate: string | null
         replReturnDate: string | null
       }>).map((r) => [
@@ -506,6 +524,7 @@ export async function getRawPerformanceDatasets(
         r.registerNo,
         r.vinNo,
         r.model,
+        r.inventoryProject,
         r.project,
         r.company,
         r.statusCode,
@@ -517,6 +536,7 @@ export async function getRawPerformanceDatasets(
         r.locationName,
         r.issueTitle,
         r.replRegNo || '',
+        r.replProject || '',
         r.replStartDate || '',
         r.replReturnDate || '',
       ])
@@ -538,6 +558,7 @@ export async function getRawPerformanceDatasets(
           'VIN',
           'Model',
           'Project',
+          'Project_Type',
           'Company',
           'Status_Code',
           'Status_Name',
@@ -548,6 +569,7 @@ export async function getRawPerformanceDatasets(
           'Service_Location',
           'Issue_Title',
           'Replacement_RegNo',
+          'Replacement_Project',
           'Replacement_Start',
           'Replacement_Return',
         ],
@@ -566,7 +588,8 @@ export async function getRawPerformanceDatasets(
           COALESCE(NULLIF(LTRIM(RTRIM(i.RegisterNo)), ''), N'รถใหม่') AS registerNo,
           ISNULL(i.VinNo, '') AS vinNo,
           ISNULL(LTRIM(RTRIM(i.Model)), N'ไม่ระบุ') AS model,
-          ISNULL(LTRIM(RTRIM(i.ProjectType)), N'ไม่ระบุ') AS project,
+          ISNULL(NULLIF(LTRIM(RTRIM(i.Project)), ''), N'ไม่ระบุ') AS inventoryProject,
+          ISNULL(NULLIF(LTRIM(RTRIM(i.ProjectType)), ''), N'ไม่ระบุ') AS project,
           ${derivedCompanyExpr('i')} AS company,
           ISNULL(i.Status, '') AS vehicleStatus,
           ISNULL(i.StatusType, '') AS vehicleSubStatus,
@@ -591,6 +614,7 @@ export async function getRawPerformanceDatasets(
         registerNo: string
         vinNo: string
         model: string
+        inventoryProject: string
         project: string
         company: string
         vehicleStatus: string
@@ -615,6 +639,7 @@ export async function getRawPerformanceDatasets(
           r.registerNo,
           r.vinNo,
           r.model,
+          r.inventoryProject,
           r.project,
           r.company,
           r.vehicleStatus,
@@ -649,6 +674,7 @@ export async function getRawPerformanceDatasets(
           'VIN',
           'Model',
           'Project',
+          'Project_Type',
           'Company',
           'Vehicle_Status',
           'Vehicle_SubStatus',
@@ -676,6 +702,14 @@ export async function getRawPerformanceDatasets(
       }
     }
 
+    if (key === 'replacements_all') {
+      return fetchReplacementFleetRawTable({
+        company: opts.company,
+        project: opts.project,
+        model: opts.model,
+      })
+    }
+
     if (key === 'maintenance_eom_backlog') {
       const backlogReport = await getMaintenanceBacklogTrendReport({
         months: 6,
@@ -693,6 +727,7 @@ export async function getRawPerformanceDatasets(
         r.registerNo,
         r.vinNo,
         r.model,
+        r.inventoryProject,
         r.project,
         r.company,
         r.ownershipLabel,
@@ -726,6 +761,7 @@ export async function getRawPerformanceDatasets(
           'VIN',
           'Model',
           'Project',
+          'Project_Type',
           'Company',
           'Ownership_Segment',
           'Has_Contract',

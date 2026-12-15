@@ -1,4 +1,4 @@
-import { getMSSQLReadOnlyPool, sql } from '@/lib/mssql'
+import { getMSSQLPool, sql } from '@/lib/mssql'
 import {
   ReplacementActiveItem,
   ReplacementPoolCar,
@@ -19,7 +19,7 @@ export async function getActiveReplacements(
   page: number
   totalPages: number
 }> {
-  const pool = await getMSSQLReadOnlyPool()
+  const pool = await getMSSQLPool()
   if (!pool) return { records: [], total: 0, page: 1, totalPages: 1 }
 
   const page = options.page && options.page > 0 ? options.page : 1
@@ -172,7 +172,7 @@ export async function getReplacementPoolCars(
   page: number
   totalPages: number
 }> {
-  const pool = await getMSSQLReadOnlyPool()
+  const pool = await getMSSQLPool()
   if (!pool) return { records: [], total: 0, page: 1, totalPages: 1 }
 
   const page = options.page && options.page > 0 ? options.page : 1
@@ -395,7 +395,7 @@ export async function getReplacementStatsSummary(): Promise<ReplacementStatsSumm
     return cachedStats.data
   }
 
-  const pool = await getMSSQLReadOnlyPool()
+  const pool = await getMSSQLPool()
   if (!pool) {
     return {
       totalFleet: 0,
@@ -512,12 +512,10 @@ export async function getReplacementStatsSummary(): Promise<ReplacementStatsSumm
 
     // Process Fleet query
     let inMaintenance = 0
-    let totalFleetCount = 0
 
     const fleetRows = (fleetStatusRes.recordset || []) as Record<string, unknown>[]
     fleetRows.forEach((row) => {
       const cnt = Number(row.cnt || 0)
-      totalFleetCount += cnt
       const s = ((row.Status as string) || '').toUpperCase()
       const st = ((row.StatusType as string) || '').toUpperCase()
       if (s === 'MAINTENANCE' || st.includes('MAINTENANCE')) {
@@ -572,7 +570,7 @@ export async function getReplacementHistory(
   page: number
   totalPages: number
 }> {
-  const pool = await getMSSQLReadOnlyPool()
+  const pool = await getMSSQLPool()
   if (!pool) return { records: [], total: 0, page: 1, totalPages: 1 }
 
   const page = options.page && options.page > 0 ? options.page : 1

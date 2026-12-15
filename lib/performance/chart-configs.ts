@@ -205,7 +205,15 @@ export const RAW_DATASET_DEFINITIONS: RawDatasetDefinition[] = [
     label: 'รถค้างซ่อม ณ สิ้นเดือน ย้อนหลัง 6 เดือน (Backlog EOM Raw)',
     sheetName: 'Raw_Backlog_EOM_6M',
     icon: '📊',
-    description: 'ระดับรายคัน ณ วันสิ้นเดือน 6 เดือนย้อนหลัง: สถานะสัญญา รถทดแทน บริษัทประกัน ชั้นประกัน อู่ และอายุงานค้าง',
+    description: 'ระดับรายคัน ณ วันสิ้นเดือน 6 เดือนย้อนหลัง: สถานะสัญญา รถทดแทน บริษัทประกัน ชั้นประกัน อู่ และ Project',
+    isSnapshot: true,
+  },
+  {
+    key: 'replacements_all',
+    label: 'กองรถทดแทนทั้งหมด: ว่าง / ไม่ว่าง / ติดจองแยกโครงการ (Replacement Raw)',
+    sheetName: 'Raw_Replacement_Fleet',
+    icon: '🚗',
+    description: 'ระดับรายคันทั้งกองรถทดแทนและคลังสำรอง: สถานะว่าง/ใช้งาน/ซ่อม/ติดจอง โครงการที่จองให้ และ Project จาก Inventory ทั้งรถทดแทนและรถหลัก',
     isSnapshot: true,
   },
   {

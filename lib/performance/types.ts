@@ -14,6 +14,7 @@ export type RawDatasetKey =
   | 'returns_repossess'
   | 'maintenance'
   | 'maintenance_eom_backlog'
+  | 'replacements_all'
   | 'policies_tax'
   | 'delivery_plan'
 

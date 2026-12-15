@@ -1,4 +1,4 @@
-import { getMSSQLPool, getMSSQLReadOnlyPool, sql } from '@/lib/mssql'
+import { getMSSQLPool, sql } from '@/lib/mssql'
 import { env } from '@/lib/env'
 import {
   buildForward12MonthBuckets,
@@ -403,11 +403,7 @@ interface BucketRowCount {
 }
 
 export async function getPerformanceDbPool() {
-  try {
-    return await getMSSQLPool()
-  } catch {
-    return await getMSSQLReadOnlyPool()
-  }
+  return await getMSSQLPool()
 }
 
 export async function getPerformanceReportData(
