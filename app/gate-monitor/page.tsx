@@ -149,6 +149,7 @@ function GateMonitorContent() {
     cancelled: 0,
   })
   const [loading, setLoading] = useState(true)
+  const [exporting, setExporting] = useState(false)
   const [page, setPage] = useState(1)
   const [totalPages, setTotalPages] = useState(1)
   const [total, setTotal] = useState(0)
@@ -193,16 +194,20 @@ function GateMonitorContent() {
     setEndDate(today)
   }, [])
 
+  const buildFilterParams = useCallback((pageNum: number, pageSize: number) => {
+    const params = new URLSearchParams({ page: String(pageNum), limit: String(pageSize) })
+    if (search) params.append('search', search)
+    if (statusFilter !== 'ALL') params.append('status', statusFilter)
+    if (vehicleTypeFilter !== 'ALL') params.append('vehicleType', vehicleTypeFilter)
+    if (startDate) params.append('startDate', startDate)
+    if (endDate) params.append('endDate', endDate)
+    return params
+  }, [search, statusFilter, vehicleTypeFilter, startDate, endDate])
+
   const fetchLogs = useCallback(async () => {
     setLoading(true)
     try {
-      const params = new URLSearchParams({ page: String(page), limit: '50' })
-      if (search) params.append('search', search)
-      if (statusFilter !== 'ALL') params.append('status', statusFilter)
-      if (vehicleTypeFilter !== 'ALL') params.append('vehicleType', vehicleTypeFilter)
-      if (startDate) params.append('startDate', startDate)
-      if (endDate) params.append('endDate', endDate)
-
+      const params = buildFilterParams(page, 50)
       const res = await fetch(`/api/gate-logs?${params.toString()}`)
       const data = await res.json()
 
@@ -219,7 +224,7 @@ function GateMonitorContent() {
     } finally {
       setLoading(false)
     }
-  }, [page, search, statusFilter, vehicleTypeFilter, startDate, endDate])
+  }, [page, buildFilterParams])
 
   useEffect(() => { fetchLogs() }, [fetchLogs])
 
@@ -340,8 +345,36 @@ function GateMonitorContent() {
     }
   }
 
-  // Export Excel
-  const handleExportExcel = () => {
+  // Export Excel — ดึงข้อมูลทุกหน้าตามตัวกรองปัจจุบัน (ไม่ใช่แค่หน้าที่แสดงอยู่)
+  const fetchAllLogsForExport = async (): Promise<GateLog[]> => {
+    const EXPORT_PAGE_SIZE = 1000
+    const all: GateLog[] = []
+    let pageNum = 1
+    let pages = 1
+    do {
+      const res = await fetch(`/api/gate-logs?${buildFilterParams(pageNum, EXPORT_PAGE_SIZE).toString()}`)
+      const data = await res.json()
+      if (!res.ok) throw new Error(data?.error || 'โหลดข้อมูลสำหรับ Export ไม่สำเร็จ')
+      all.push(...(data.logs || []))
+      pages = data.totalPages || 1
+      pageNum++
+    } while (pageNum <= pages)
+    return all
+  }
+
+  const handleExportExcel = async () => {
+    if (exporting) return
+    setExporting(true)
+    let exportLogs: GateLog[]
+    try {
+      exportLogs = await fetchAllLogsForExport()
+    } catch (err) {
+      console.error('Failed to export gate logs:', err)
+      setToast({ type: 'error', message: err instanceof Error ? err.message : 'Export ไม่สำเร็จ' })
+      setExporting(false)
+      return
+    }
+
     const headers = [
       'ข้อมูลรถ / ทะเบียน', 'ประเภทรายการ', 'จำนวนเข้า', 'จำนวนออก', 'คงเหลือในลาน',
       'เหตุผล(เข้า)', 'เวลาเข้า', 'รปภ(เข้า)',
@@ -349,7 +382,7 @@ function GateMonitorContent() {
       'ระยะเวลา', 'สถานะ', 'วันที่บันทึก'
     ]
 
-    const rows = logs.map(log => {
+    const rows = exportLogs.map(log => {
       const isNewCar = isNewCarRecord(log)
       const remaining = Math.max(0, log.QuantityIn - log.QuantityOut)
       return [
@@ -386,6 +419,7 @@ function GateMonitorContent() {
       rows,
       fileName: 'Gate_Log_Report',
     })
+    setExporting(false)
   }
 
   return (
@@ -419,7 +453,7 @@ function GateMonitorContent() {
               อัปเดตล่าสุด {lastUpdated.toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', second: '2-digit' })} · รีเฟรชใน {Math.floor(nextRefreshIn / 60)}:{String(nextRefreshIn % 60).padStart(2, '0')}
             </span>
           )}
-          <ExportButton onClick={handleExportExcel} label="📥 Export Excel" />
+          <ExportButton onClick={handleExportExcel} label={exporting ? '⏳ กำลัง Export...' : '📥 Export Excel'} />
           <button
             onClick={fetchLogs}
             disabled={loading}

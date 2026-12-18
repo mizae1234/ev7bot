@@ -11,8 +11,9 @@ export async function GET(req: NextRequest) {
     }
 
     const searchParams = req.nextUrl.searchParams
-    const page = parseInt(searchParams.get('page') || '1')
-    const limit = parseInt(searchParams.get('limit') || '50')
+    const MAX_LIMIT = 1000
+    const page = Math.max(1, parseInt(searchParams.get('page') || '1') || 1)
+    const limit = Math.min(MAX_LIMIT, Math.max(1, parseInt(searchParams.get('limit') || '50') || 50))
     const search = searchParams.get('search') || ''
     const status = searchParams.get('status') || 'ALL'
     const vehicleType = searchParams.get('vehicleType') || 'ALL' // 'ALL' | 'NEW_CAR' | 'PLATE'
